@@ -1,0 +1,618 @@
+diff --git a/CMake/automate-vcpkg.cmake b/CMake/automate-vcpkg.cmake
+index 238b9ddc..03484bbc 100644
+--- a/CMake/automate-vcpkg.cmake
++++ b/CMake/automate-vcpkg.cmake
+@@ -90,7 +90,7 @@ macro(vcpkg_bootstrap)
+     _install_or_update_vcpkg()
+ 
+     # Find out whether the user supplied their own VCPKG toolchain file
+-    if(NOT DEFINED ${CMAKE_TOOLCHAIN_FILE})
++    if(NOT CMAKE_TOOLCHAIN_FILE)
+         # We know this wasn't set before so we need point the toolchain file to the newly found VCPKG_ROOT
+         set(CMAKE_TOOLCHAIN_FILE ${VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake CACHE STRING "")
+     
+@@ -101,6 +101,7 @@ macro(vcpkg_bootstrap)
+     else()
+         # VCPKG_ROOT has been defined by the toolchain file already
+         set(AUTOMATE_VCPKG_USE_SYSTEM_VCPKG ON)
++        include(${CMAKE_TOOLCHAIN_FILE})
+     endif()
+     
+     message(STATUS "Automate VCPKG status:")
+@@ -117,7 +118,7 @@ macro(_install_or_update_vcpkg)
+         # If a reproducible build is desired (and potentially old libraries are # ok), uncomment the
+         # following line and pin the vcpkg repository to a specific githash.
+         # execute_process(COMMAND git checkout 745a0aea597771a580d0b0f4886ea1e3a94dbca6 WORKING_DIRECTORY ${VCPKG_ROOT})
+-    else()
++    elseif(NOT EXISTS "${VCPKG_ROOT}/.oot_deps_installed_9_3_1")
+         # The following command has no effect if the vcpkg repository is in a detached head state.
+         message(STATUS "Auto-updating vcpkg in ${VCPKG_ROOT}")
+         execute_process(COMMAND git pull WORKING_DIRECTORY ${VCPKG_ROOT})
+@@ -148,20 +149,23 @@ endmacro()
+ 
+ # Installs the list of packages given as parameters using Vcpkg
+ macro(vcpkg_install_packages)
+-    
+-    # Need the given list to be space-separated
+-    #string (REPLACE ";" " " PACKAGES_LIST_STR "${ARGN}")
++    if(EXISTS "${VCPKG_ROOT}/.oot_deps_installed_9_3_1")
++        message(STATUS "vcpkg dependencies already cached in ${VCPKG_ROOT}, skipping vcpkg install")
++    else()
++        # Need the given list to be space-separated
++        #string (REPLACE ";" " " PACKAGES_LIST_STR "${ARGN}")
+ 
+-    message(STATUS "Installing/Updating the following vcpkg-packages: ${PACKAGES_LIST_STR}")
++        message(STATUS "Installing/Updating the following vcpkg-packages: ${PACKAGES_LIST_STR}")
+ 
+-    if (VCPKG_TRIPLET)
+-        set(ENV{VCPKG_DEFAULT_TRIPLET} "${VCPKG_TRIPLET}")
+-    endif()
++        if (VCPKG_TRIPLET)
++            set(ENV{VCPKG_DEFAULT_TRIPLET} "${VCPKG_TRIPLET}")
++        endif()
+ 
+-    execute_process(
+-        COMMAND ${VCPKG_EXEC} install ${ARGN}
+-        WORKING_DIRECTORY ${VCPKG_ROOT}
+-        )
++        execute_process(
++            COMMAND ${VCPKG_EXEC} install ${ARGN}
++            WORKING_DIRECTORY ${VCPKG_ROOT}
++            )
++    endif()
+ endmacro()
+     
+ # MIT License
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index eb3c3875..255bd292 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -44,7 +44,7 @@ set(PROJECT_TEAM "github.com/harbourmasters" CACHE STRING "" FORCE)
+ 
+ execute_process(
+     COMMAND git branch --show-current
+-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
++    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+     OUTPUT_VARIABLE GIT_BRANCH
+     OUTPUT_STRIP_TRAILING_WHITESPACE
+ )
+@@ -53,7 +53,7 @@ set(CMAKE_PROJECT_GIT_BRANCH "${GIT_BRANCH}" CACHE STRING "Git branch" FORCE)
+ 
+ execute_process(
+     COMMAND git rev-parse HEAD
+-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
++    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+     OUTPUT_VARIABLE GIT_COMMIT_HASH
+     OUTPUT_STRIP_TRAILING_WHITESPACE
+ )
+@@ -65,7 +65,7 @@ set(CMAKE_PROJECT_GIT_COMMIT_HASH "${SHORT_COMMIT_HASH}" CACHE STRING "Git commi
+ 
+ execute_process(
+     COMMAND git describe --tags --abbrev=0 --exact-match HEAD
+-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
++    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+     OUTPUT_VARIABLE GIT_COMMIT_TAG
+     OUTPUT_STRIP_TRAILING_WHITESPACE
+ )
+@@ -76,7 +76,7 @@ endif()
+ 
+ set(CMAKE_PROJECT_GIT_COMMIT_TAG "${GIT_COMMIT_TAG}" CACHE STRING "Git commit tag" FORCE)
+ 
+-set_property(DIRECTORY ${CMAKE_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT soh)
++set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT soh)
+ add_compile_options($<$<CXX_COMPILER_ID:MSVC>:/MP>)
+ add_compile_options($<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+ add_compile_options($<$<CXX_COMPILER_ID:MSVC>:/Zc:preprocessor>)
+@@ -340,18 +340,18 @@ list(FILTER SOH_O2R_ASSETS EXCLUDE REGEX "/soh/assets/custom/shaders/")
+ file(GLOB_RECURSE SOH_O2R_SHADERS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/libultraship/src/fast/shaders/*)
+ add_custom_command(
+     OUTPUT ${CMAKE_BINARY_DIR}/soh/soh.o2r
+-    # copy LUS default shaders into assets/custom
+-    COMMAND ${CMAKE_COMMAND} -E rm -r -f ${CMAKE_CURRENT_SOURCE_DIR}/soh/assets/custom/shaders/
+-    COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/libultraship/src/fast/shaders/ ${CMAKE_CURRENT_SOURCE_DIR}/soh/assets/custom/shaders/
++    # copy LUS default shaders into a build-dir staging copy so the submodule stays clean
++    COMMAND ${CMAKE_COMMAND} -E rm -r -f ${CMAKE_BINARY_DIR}/soh/custom_staging
++    COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/soh/assets/custom ${CMAKE_BINARY_DIR}/soh/custom_staging
++    COMMAND ${CMAKE_COMMAND} -E rm -r -f ${CMAKE_BINARY_DIR}/soh/custom_staging/shaders/
++    COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/libultraship/src/fast/shaders/ ${CMAKE_BINARY_DIR}/soh/custom_staging/shaders/
+ 
+     COMMAND $<TARGET_FILE:soh-o2r-packer>
+-            ${CMAKE_CURRENT_SOURCE_DIR}/soh/assets/custom
++            ${CMAKE_BINARY_DIR}/soh/custom_staging
+             ${CMAKE_BINARY_DIR}/soh/soh.o2r
+             ${CMAKE_PROJECT_VERSION}
+-    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_BINARY_DIR}/soh/soh.o2r ${CMAKE_CURRENT_SOURCE_DIR}/soh.o2r
+     COMMENT "Generating soh.o2r..."
+     DEPENDS soh-o2r-packer ${SOH_O2R_ASSETS} ${SOH_O2R_SHADERS}
+-    BYPRODUCTS ${CMAKE_SOURCE_DIR}/soh.o2r
+     VERBATIM
+ )
+ add_custom_target(GenerateSohOtr ALL DEPENDS ${CMAKE_BINARY_DIR}/soh/soh.o2r)
+@@ -376,23 +376,23 @@ target_compile_definitions(libultraship PUBLIC INCLUDE_MPQ_SUPPORT)
+ add_subdirectory(soh)
+ 
+ set_property(TARGET soh PROPERTY APPIMAGE_DESKTOP_FILE_TERMINAL YES)
+-set_property(TARGET soh PROPERTY APPIMAGE_DESKTOP_FILE "${CMAKE_SOURCE_DIR}/scripts/linux/appimage/soh.desktop")
++set_property(TARGET soh PROPERTY APPIMAGE_DESKTOP_FILE "${CMAKE_CURRENT_SOURCE_DIR}/scripts/linux/appimage/soh.desktop")
+ set_property(TARGET soh PROPERTY APPIMAGE_ICON_FILE "${CMAKE_BINARY_DIR}/sohIcon.png")
+ 
+ if("${CMAKE_SYSTEM_NAME}" STREQUAL "Linux")
+ install(FILES "${CMAKE_BINARY_DIR}/soh/soh.o2r" DESTINATION . COMPONENT ship)
+-install(DIRECTORY "${CMAKE_SOURCE_DIR}/soh/assets/yml/" DESTINATION assets COMPONENT ship)
++install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/soh/assets/yml/" DESTINATION assets COMPONENT ship)
+ endif()
+ 
+ if ("${CMAKE_SYSTEM_NAME}" STREQUAL "Windows")
+-install(DIRECTORY "${CMAKE_SOURCE_DIR}/soh/assets/yml/" DESTINATION assets COMPONENT ship)
++install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/soh/assets/yml/" DESTINATION assets COMPONENT ship)
+ endif()
+ 
+ if(CMAKE_SYSTEM_NAME MATCHES "Linux")
+     find_package(ImageMagick COMPONENTS convert)
+     if (ImageMagick_FOUND)
+         execute_process (
+-            COMMAND ${ImageMagick_convert_EXECUTABLE} ${CMAKE_SOURCE_DIR}/soh/macosx/sohIcon.png -resize 512x512 ${CMAKE_BINARY_DIR}/sohIcon.png
++            COMMAND ${ImageMagick_convert_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/soh/macosx/sohIcon.png -resize 512x512 ${CMAKE_BINARY_DIR}/sohIcon.png
+             OUTPUT_VARIABLE outVar
+         )
+     endif()
+@@ -401,25 +401,25 @@ endif()
+ if(CMAKE_SYSTEM_NAME MATCHES "Darwin")
+ add_custom_target(CreateOSXIcons
+     COMMAND mkdir -p ${CMAKE_BINARY_DIR}/macosx/soh.iconset
+-    COMMAND sips -z 16 16     ${CMAKE_SOURCE_DIR}/soh/macosx/sohIcon.png --out ${CMAKE_BINARY_DIR}/macosx/soh.iconset/icon_16x16.png
+-    COMMAND sips -z 32 32     ${CMAKE_SOURCE_DIR}/soh/macosx/sohIcon.png --out ${CMAKE_BINARY_DIR}/macosx/soh.iconset/icon_16x16@2x.png
+-    COMMAND sips -z 32 32     ${CMAKE_SOURCE_DIR}/soh/macosx/sohIcon.png --out ${CMAKE_BINARY_DIR}/macosx/soh.iconset/icon_32x32.png
+-    COMMAND sips -z 64 64     ${CMAKE_SOURCE_DIR}/soh/macosx/sohIcon.png --out ${CMAKE_BINARY_DIR}/macosx/soh.iconset/icon_32x32@2x.png
+-    COMMAND sips -z 128 128   ${CMAKE_SOURCE_DIR}/soh/macosx/sohIcon.png --out ${CMAKE_BINARY_DIR}/macosx/soh.iconset/icon_128x128.png
+-    COMMAND sips -z 256 256   ${CMAKE_SOURCE_DIR}/soh/macosx/sohIcon.png --out ${CMAKE_BINARY_DIR}/macosx/soh.iconset/icon_128x128@2x.png
+-    COMMAND sips -z 256 256   ${CMAKE_SOURCE_DIR}/soh/macosx/sohIcon.png --out ${CMAKE_BINARY_DIR}/macosx/soh.iconset/icon_256x256.png
+-    COMMAND sips -z 512 512   ${CMAKE_SOURCE_DIR}/soh/macosx/sohIcon.png --out ${CMAKE_BINARY_DIR}/macosx/soh.iconset/icon_256x256@2x.png
+-    COMMAND sips -z 512 512   ${CMAKE_SOURCE_DIR}/soh/macosx/sohIcon.png --out ${CMAKE_BINARY_DIR}/macosx/soh.iconset/icon_512x512.png
+-    COMMAND cp                ${CMAKE_SOURCE_DIR}/soh/macosx/sohIcon.png ${CMAKE_BINARY_DIR}/macosx/soh.iconset/icon_512x512@2x.png
++    COMMAND sips -z 16 16     ${CMAKE_CURRENT_SOURCE_DIR}/soh/macosx/sohIcon.png --out ${CMAKE_BINARY_DIR}/macosx/soh.iconset/icon_16x16.png
++    COMMAND sips -z 32 32     ${CMAKE_CURRENT_SOURCE_DIR}/soh/macosx/sohIcon.png --out ${CMAKE_BINARY_DIR}/macosx/soh.iconset/icon_16x16@2x.png
++    COMMAND sips -z 32 32     ${CMAKE_CURRENT_SOURCE_DIR}/soh/macosx/sohIcon.png --out ${CMAKE_BINARY_DIR}/macosx/soh.iconset/icon_32x32.png
++    COMMAND sips -z 64 64     ${CMAKE_CURRENT_SOURCE_DIR}/soh/macosx/sohIcon.png --out ${CMAKE_BINARY_DIR}/macosx/soh.iconset/icon_32x32@2x.png
++    COMMAND sips -z 128 128   ${CMAKE_CURRENT_SOURCE_DIR}/soh/macosx/sohIcon.png --out ${CMAKE_BINARY_DIR}/macosx/soh.iconset/icon_128x128.png
++    COMMAND sips -z 256 256   ${CMAKE_CURRENT_SOURCE_DIR}/soh/macosx/sohIcon.png --out ${CMAKE_BINARY_DIR}/macosx/soh.iconset/icon_128x128@2x.png
++    COMMAND sips -z 256 256   ${CMAKE_CURRENT_SOURCE_DIR}/soh/macosx/sohIcon.png --out ${CMAKE_BINARY_DIR}/macosx/soh.iconset/icon_256x256.png
++    COMMAND sips -z 512 512   ${CMAKE_CURRENT_SOURCE_DIR}/soh/macosx/sohIcon.png --out ${CMAKE_BINARY_DIR}/macosx/soh.iconset/icon_256x256@2x.png
++    COMMAND sips -z 512 512   ${CMAKE_CURRENT_SOURCE_DIR}/soh/macosx/sohIcon.png --out ${CMAKE_BINARY_DIR}/macosx/soh.iconset/icon_512x512.png
++    COMMAND cp                ${CMAKE_CURRENT_SOURCE_DIR}/soh/macosx/sohIcon.png ${CMAKE_BINARY_DIR}/macosx/soh.iconset/icon_512x512@2x.png
+     COMMAND iconutil -c icns -o ${CMAKE_BINARY_DIR}/macosx/soh.icns ${CMAKE_BINARY_DIR}/macosx/soh.iconset
+-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
++    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+     COMMENT "Creating OSX icons ..."
+     )
+ add_dependencies(soh CreateOSXIcons)
+ 
+ set(PROGRAM_PERMISSIONS_EXECUTE OWNER_EXECUTE OWNER_WRITE OWNER_READ GROUP_EXECUTE GROUP_READ WORLD_EXECUTE WORLD_READ)
+ 
+-install(DIRECTORY "${CMAKE_SOURCE_DIR}/soh/assets/yml/" DESTINATION assets)
++install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/soh/assets/yml/" DESTINATION assets)
+ 
+ # Rename the installed soh binary to drop the macos suffix
+ INSTALL(CODE "FILE(RENAME \${CMAKE_INSTALL_PREFIX}/../MacOS/soh-macos \${CMAKE_INSTALL_PREFIX}/../MacOS/soh)")
+@@ -432,7 +432,7 @@ install(CODE "
+ endif()
+ 
+ if(CMAKE_SYSTEM_NAME MATCHES "Windows|NintendoSwitch|CafeOS")
+-install(FILES ${CMAKE_SOURCE_DIR}/README.md DESTINATION . COMPONENT ship RENAME readme.txt )
++install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/README.md DESTINATION . COMPONENT ship RENAME readme.txt )
+ endif()
+ 
+ if(CMAKE_SYSTEM_NAME MATCHES "Linux")
+@@ -443,5 +443,5 @@ elseif(CMAKE_SYSTEM_NAME MATCHES "Darwin")
+     set(CPACK_GENERATOR "Bundle")
+ endif()
+ 
+-set(CPACK_PROJECT_CONFIG_FILE ${CMAKE_SOURCE_DIR}/CMake/Packaging-2.cmake)
++set(CPACK_PROJECT_CONFIG_FILE ${CMAKE_CURRENT_SOURCE_DIR}/CMake/Packaging-2.cmake)
+ include(CMake/Packaging.cmake)
+diff --git a/soh/CMakeLists.txt b/soh/CMakeLists.txt
+index f356d214..7cd6cce4 100644
+--- a/soh/CMakeLists.txt
++++ b/soh/CMakeLists.txt
+@@ -111,8 +111,8 @@ set(PROJECT_NAME soh)
+ ################################################################################
+ # Sources
+ ################################################################################
+-configure_file( ${CMAKE_CURRENT_SOURCE_DIR}/src/boot/build.c.in ${CMAKE_CURRENT_SOURCE_DIR}/src/boot/build.c @ONLY)
+-configure_file( ${CMAKE_CURRENT_SOURCE_DIR}/properties.h.in ${CMAKE_CURRENT_SOURCE_DIR}/properties.h @ONLY)
++configure_file( ${CMAKE_CURRENT_SOURCE_DIR}/src/boot/build.c.in ${CMAKE_CURRENT_BINARY_DIR}/generated/build.c @ONLY)
++configure_file( ${CMAKE_CURRENT_SOURCE_DIR}/properties.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/properties.h @ONLY)
+ 
+ set(Header_Files "resource.h")
+ source_group("headers" FILES ${Header_Files})
+@@ -215,6 +215,9 @@ source_group("src\\overlays\\gamestates" REGULAR_EXPRESSION  "src/overlays/games
+ source_group("src\\overlays\\misc" REGULAR_EXPRESSION  "src/overlays/misc/*")
+ # }}}
+ 
++list(FILTER src__ EXCLUDE REGEX "src/boot/build\\.c$")
++list(APPEND src__ ${CMAKE_CURRENT_BINARY_DIR}/generated/build.c)
++
+ set(ALL_FILES
+     ${Header_Files}
+     ${Header_Files__include}
+@@ -261,29 +264,7 @@ endif()
+ # MSVC runtime library
+ ################################################################################
+ if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
+-    get_property(MSVC_RUNTIME_LIBRARY_DEFAULT TARGET ${PROJECT_NAME} PROPERTY MSVC_RUNTIME_LIBRARY)
+-    if(SOH_WINDOWS_64BIT)
+-        string(CONCAT "MSVC_RUNTIME_LIBRARY_STR"
+-            $<$<CONFIG:Debug>:
+-                MultiThreadedDebug
+-            >
+-            $<$<CONFIG:Release>:
+-                MultiThreaded
+-            >
+-            $<$<NOT:$<OR:$<CONFIG:Debug>,$<CONFIG:Release>>>:${MSVC_RUNTIME_LIBRARY_DEFAULT}>
+-        )
+-    elseif("${CMAKE_VS_PLATFORM_NAME}" STREQUAL "Win32")
+-        string(CONCAT "MSVC_RUNTIME_LIBRARY_STR"
+-            $<$<CONFIG:Debug>:
+-                MultiThreadedDebug
+-            >
+-            $<$<CONFIG:Release>:
+-                MultiThreaded
+-            >
+-            $<$<NOT:$<OR:$<CONFIG:Debug>,$<CONFIG:Release>>>:${MSVC_RUNTIME_LIBRARY_DEFAULT}>
+-        )
+-    endif()
+-    set_target_properties(${PROJECT_NAME} PROPERTIES MSVC_RUNTIME_LIBRARY ${MSVC_RUNTIME_LIBRARY_STR})
++    set_target_properties(${PROJECT_NAME} PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+ endif()
+ ################################################################################
+ # Find/download Dr Libs (For custom audio)
+@@ -317,6 +298,7 @@ endif()
+ ################################################################################
+ 
+ target_include_directories(${PROJECT_NAME} PRIVATE
++    ${CMAKE_CURRENT_BINARY_DIR}/generated/
+     ${CMAKE_CURRENT_SOURCE_DIR}/include/
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/
+     ${CMAKE_CURRENT_SOURCE_DIR}/assets/
+@@ -334,12 +316,11 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
+         target_compile_definitions(${PROJECT_NAME} PRIVATE
+             "$<$<CONFIG:Debug>:"
+                 "_DEBUG;"
+-                "_CRT_SECURE_NO_WARNINGS;"
+-                "ENABLE_DX11;"
+             ">"
+-            "$<$<CONFIG:Release>:"
++            "$<$<NOT:$<CONFIG:Debug>>:"
+                 "NDEBUG;"
+             ">"
++            "ENABLE_DX11;"
+             "INCLUDE_GAME_PRINTF;"
+             "F3DEX_GBI_2"
+             "UNICODE;"
+@@ -414,13 +395,15 @@ if(MSVC)
+             $<$<CONFIG:Debug>:
+                 /Od
+             >
+-            $<$<CONFIG:Release>:
++            $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:
+                 /O2;
+                 /Oi;
+                 /Gy;
+             >
++            $<$<CONFIG:RelWithDebInfo>:
++                /Zi;
++            >
+             /W3;
+-            /WX;
+             /bigobj;
+             /sdl-;
+             /permissive-;
+@@ -453,7 +436,7 @@ if(MSVC)
+             $<$<CONFIG:Debug>:
+                 /INCREMENTAL
+             >
+-            $<$<CONFIG:Release>:
++            $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:
+                 /OPT:REF;
+                 /OPT:ICF;
+                 /INCREMENTAL:NO;
+@@ -602,14 +585,14 @@ if (CMAKE_GENERATOR MATCHES "Visual Studio")
+     add_custom_command(
+     TARGET ${PROJECT_NAME}
+     POST_BUILD
+-    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different ${CMAKE_SOURCE_DIR}/soh/assets/yml ${CMAKE_BINARY_DIR}/soh/assets
++    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different ${CMAKE_CURRENT_SOURCE_DIR}/assets/yml ${CMAKE_BINARY_DIR}/soh/assets
+     )
+ endif()
+ add_custom_command(
+     TARGET ${PROJECT_NAME}
+     POST_BUILD
+     COMMENT "Copying asset ymls..."
+-    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different ${CMAKE_SOURCE_DIR}/soh/assets/yml $<TARGET_FILE_DIR:soh>/assets
++    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different ${CMAKE_CURRENT_SOURCE_DIR}/assets/yml $<TARGET_FILE_DIR:soh>/assets
+ )
+ ################################################################################
+ # Dependencies
+@@ -753,8 +736,15 @@ INSTALL(FILES $<TARGET_PDB_FILE:soh> DESTINATION debug COMPONENT ship)
+ INSTALL(FILES ${CMAKE_BINARY_DIR}/soh/soh.o2r DESTINATION . COMPONENT ship)
+ endif()
+ 
+-find_program(CURL NAMES curl DOC "Path to the curl program.  Used to download files.")
+-execute_process(COMMAND ${CURL} -sSfL https://raw.githubusercontent.com/mdqinc/SDL_GameControllerDB/master/gamecontrollerdb.txt -o ${CMAKE_BINARY_DIR}/gamecontrollerdb.txt OUTPUT_VARIABLE RESULT)
++if(NOT EXISTS "${CMAKE_BINARY_DIR}/gamecontrollerdb.txt")
++    find_program(CURL NAMES curl DOC "Path to the curl program.  Used to download files.")
++    if(CURL)
++        execute_process(COMMAND ${CURL} -sSfL https://raw.githubusercontent.com/mdqinc/SDL_GameControllerDB/master/gamecontrollerdb.txt -o ${CMAKE_BINARY_DIR}/gamecontrollerdb.txt OUTPUT_VARIABLE RESULT)
++    endif()
++    if(NOT EXISTS "${CMAKE_BINARY_DIR}/gamecontrollerdb.txt")
++        file(WRITE "${CMAKE_BINARY_DIR}/gamecontrollerdb.txt" "")
++    endif()
++endif()
+ 
+ if("${CMAKE_SYSTEM_NAME}" STREQUAL "Darwin")
+ configure_file( ${CMAKE_CURRENT_SOURCE_DIR}/macosx/Info.plist.in ${CMAKE_BINARY_DIR}/macosx/Info.plist @ONLY)
+@@ -765,6 +755,13 @@ elseif(NOT "${CMAKE_SYSTEM_NAME}" MATCHES "NintendoSwitch|CafeOS")
+ INSTALL(FILES ${CMAKE_BINARY_DIR}/gamecontrollerdb.txt DESTINATION . COMPONENT ship)
+ endif()
+ 
++if(TARGET oot_reimagined_core)
++    list(APPEND ADDITIONAL_LIBRARY_DEPENDENCIES oot_reimagined_core ZLIB::ZLIB)
++endif()
++if(WIN32)
++    list(APPEND ADDITIONAL_LIBRARY_DEPENDENCIES d3d11 dxgi d3dcompiler psapi)
++endif()
++
+ if(CMAKE_SYSTEM_NAME MATCHES "NintendoSwitch|CafeOS")
+     if (NOT TARGET pathconf)
+         add_library(pathconf OBJECT platform/pathconf.c)
+diff --git a/soh/assets/tools/torch-cli/main.cpp b/soh/assets/tools/torch-cli/main.cpp
+index bc2a3d14..ff266538 100644
+--- a/soh/assets/tools/torch-cli/main.cpp
++++ b/soh/assets/tools/torch-cli/main.cpp
+@@ -8,6 +8,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <filesystem>
++#include <fstream>
+ #include <string>
+ #include <vector>
+ 
+@@ -97,8 +98,24 @@ int main(int argc, char** argv) {
+     }
+ 
+     for (const auto& rom : roms) {
++        std::ifstream inFile(rom, std::ios::binary | std::ios::ate);
++        if (!inFile) {
++            fprintf(stderr, "failed to open %s\n", rom.c_str());
++            return 1;
++        }
++        const std::streamsize size = inFile.tellg();
++        if (size <= 0) {
++            fprintf(stderr, "empty or unreadable rom %s\n", rom.c_str());
++            return 1;
++        }
++        inFile.seekg(0, std::ios::beg);
++        std::vector<uint8_t> romBytes(static_cast<size_t>(size));
++        if (!inFile.read(reinterpret_cast<char*>(romBytes.data()), size)) {
++            fprintf(stderr, "failed to read %s\n", rom.c_str());
++            return 1;
++        }
+         // A fresh extraction per ROM; torch names the archive from config.yml.
+-        const std::string archive = SohTorch::Extract(rom, src, dest, version, nullptr);
++        const std::string archive = SohTorch::Extract(std::move(romBytes), src, dest, version, nullptr);
+         if (archive.empty()) {
+             fprintf(stderr, "failed to extract %s\n", rom.c_str());
+             return 1;
+diff --git a/soh/soh/OTRGlobals.cpp b/soh/soh/OTRGlobals.cpp
+index 67bd1777..330cc1f7 100644
+--- a/soh/soh/OTRGlobals.cpp
++++ b/soh/soh/OTRGlobals.cpp
+@@ -43,6 +43,7 @@
+ #include "frame_interpolation.h"
+ #include "SohGui/SohMenu.h"
+ #include "SohGui/SohGui.hpp"
++#include "testing/ModTestHarness.h"
+ #include "variables.h"
+ #include "z64.h"
+ #include "macros.h"
+@@ -424,7 +425,9 @@ void OTRGlobals::RunExtract(int argc, char* argv[]) {
+     std::vector<std::string> args;
+     if (argc > 1) {
+         for (int i = 1; i < argc; i++) {
+-            args.push_back(argv[i]);
++            if (argv[i] != nullptr && argv[i][0] != '-') {
++                args.push_back(argv[i]);
++            }
+         }
+     }
+     Extractor extract;
+@@ -1623,6 +1626,7 @@ extern "C" void InitOTR(int argc, char* argv[]) {
+     ShipInit::InitAll();
+     Rando::StaticData::InitHashMaps();
+     OTRGlobals::Instance->gRandoContext->AddExcludedOptions();
++    OotModTest_OnEngineInitialized();
+ }
+ 
+ extern "C" void SaveManager_ThreadPoolWait() {
+diff --git a/soh/src/code/graph.c b/soh/src/code/graph.c
+index 4190955a..20bd8b28 100644
+--- a/soh/src/code/graph.c
++++ b/soh/src/code/graph.c
+@@ -10,6 +10,8 @@
+ #include <libultraship/bridge/windowbridge.h>
+ #include "soh/Enhancements/gameconsole.h"
+ #include "soh/OTRGlobals.h"
++#include "testing/ModTestHarness.h"
++#include "testing/PerfMetrics.h"
+ 
+ #define GFXPOOL_HEAD_MAGIC 0x1234
+ #define GFXPOOL_TAIL_MAGIC 0x5678
+@@ -470,24 +472,42 @@ static void RunFrame() {
+         uint64_t freq = GetFrequency();
+ 
+         while (GameState_IsRunning(gGameState)) {
+-            // uint64_t ticksA, ticksB;
+-            // ticksA = GetPerfCounter();
++            uint64_t frameStartTicks = GetPerfCounter();
++            uint64_t simStartTicks = 0;
++            uint64_t simEndTicks = 0;
++            uint64_t gpuStartTicks = 0;
++            uint64_t frameEndTicks = 0;
+ 
++            OotPerf_BeginFrame();
+             Graph_StartFrame();
+ 
+             PadMgr_ThreadEntry(&gPadMgr);
+ 
++            simStartTicks = GetPerfCounter();
+             Graph_Update(&runFrameContext.gfxCtx, gGameState);
+-            // ticksB = GetPerfCounter();
++            simEndTicks = GetPerfCounter();
+ 
+             if (GfxDebuggerIsDebuggingRequested()) {
+                 GfxDebuggerDebugDisplayList(runFrameContext.gfxCtx.workBuffer);
+             }
+ 
++            gpuStartTicks = GetPerfCounter();
+             Graph_ProcessGfxCommands(runFrameContext.gfxCtx.workBuffer);
++            frameEndTicks = GetPerfCounter();
++
++            {
++                double invFreqMs = (freq > 0) ? (1000.0 / (double)freq) : 0.0;
++                double totalMs = (double)(frameEndTicks - frameStartTicks) * invFreqMs;
++                double cpuSimMs = (double)(simEndTicks - simStartTicks) * invFreqMs;
++                double gpuSubmitMs = (double)(frameEndTicks - gpuStartTicks) * invFreqMs;
++
++                if (OotModTest_IsActive() && gPlayState != NULL && gGameState == (GameState*)gPlayState) {
++                    OotModTest_OnFrameComplete(gPlayState, totalMs, cpuSimMs, gpuSubmitMs);
++                } else {
++                    OotPerf_EndFrame(totalMs, cpuSimMs, gpuSubmitMs);
++                }
++            }
+ 
+-            // uint64_t diff = (ticksB - ticksA) / (freq / 1000);
+-            // printf("Frame simulated in %ims\n", diff);
+             runFrameContext.state = 1;
+             ProcessSaveStateRequests();
+             return;
+@@ -503,11 +523,11 @@ static void RunFrame() {
+     osSyncPrintf("グラフィックスレッド実行終了\n"); // "End of graphic thread execution"
+ 
+     // Graph_Update(gfxCtxTest, gameStateTest);
+-    exit(0);
++    exit(OotModTest_IsActive() ? OotModTest_GetExitCode() : 0);
+ }
+ 
+ void Graph_ThreadEntry(void* arg0) {
+-    while (WindowIsRunning()) {
++    while (WindowIsRunning() && !OotModTest_ShouldRequestExit()) {
+         RunFrame();
+     }
+ }
+diff --git a/soh/src/code/main.c b/soh/src/code/main.c
+index 4e68d5da..a505cc91 100644
+--- a/soh/src/code/main.c
++++ b/soh/src/code/main.c
+@@ -10,6 +10,7 @@
+ #include <soh/Enhancements/bootcommands.h>
+ #include "soh/OTRGlobals.h"
+ #include "soh/CrashHandlerExt.h"
++#include "testing/ModTestHarness.h"
+ 
+ s32 gScreenWidth = SCREEN_WIDTH;
+ s32 gScreenHeight = SCREEN_HEIGHT;
+@@ -45,23 +46,42 @@ void Main_LogSystemHeap(void) {
+ 
+ #ifdef _WIN32
+ int SDL_main(int argc, char* argv[]) {
+-    AllocConsole();
+-    (void)freopen("CONIN$", "r", stdin);
+-    (void)freopen("CONOUT$", "w", stdout);
+-    (void)freopen("CONOUT$", "w", stderr);
++    OotModTest_InitFromArgs(argc, argv);
++    {
++        HANDLE hStdOut = GetStdHandle(STD_OUTPUT_HANDLE);
++        BOOL hasParentStdOut =
++            (hStdOut != NULL && hStdOut != INVALID_HANDLE_VALUE && GetFileType(hStdOut) != FILE_TYPE_UNKNOWN);
++        if (!OotModTest_IsActive() && !hasParentStdOut) {
++            AllocConsole();
++            (void)freopen("CONIN$", "r", stdin);
++            (void)freopen("CONOUT$", "w", stdout);
++            (void)freopen("CONOUT$", "w", stderr);
+ #ifndef _DEBUG
+-    ShowWindow(GetConsoleWindow(), SW_HIDE);
++            ShowWindow(GetConsoleWindow(), SW_HIDE);
+ #endif
++        }
++    }
+     // Allow non-ascii characters for Windows
+     setlocale(LC_ALL, ".UTF8");
+     // Keep '.' as the decimal point, user locale may use ','
+     setlocale(LC_NUMERIC, "C");
++    if (OotModTest_ShouldRequestExit()) {
++        return OotModTest_GetExitCode();
++    }
+ 
+ #else //_WIN32
+ int main(int argc, char* argv[]) {
++    OotModTest_InitFromArgs(argc, argv);
++    if (OotModTest_ShouldRequestExit()) {
++        return OotModTest_GetExitCode();
++    }
+ #endif
+     GameConsole_Init();
+     InitOTR(argc, argv);
++    if (OotModTest_ShouldRequestExit()) {
++        DeinitOTR();
++        return OotModTest_GetExitCode();
++    }
+     // TODO: Was moved to below InitOTR because it requires window to be setup. But will be late to catch crashes.
+     CrashHandlerRegisterCallback(CrashHandler_PrintSohData);
+     BootCommands_Init();
+@@ -70,7 +90,7 @@ int main(int argc, char* argv[]) {
+     Main(0);
+     DeinitOTR();
+     Heaps_Free();
+-    return 0;
++    return OotModTest_IsActive() ? OotModTest_GetExitCode() : 0;
+ }
+ 
+ void Main(void* arg) {
+diff --git a/soh/src/code/title_setup.c b/soh/src/code/title_setup.c
+index 1e709dc1..acda52c5 100644
+--- a/soh/src/code/title_setup.c
++++ b/soh/src/code/title_setup.c
+@@ -1,6 +1,13 @@
+ #include "global.h"
++#include "testing/ModTestHarness.h"
+ 
+ void TitleSetup_InitImpl(GameState* gameState) {
++    if (OotModTest_ShouldBypassTitleSetup()) {
++        SaveContext_Init();
++        OotModTest_SetupDirectBootState(gameState);
++        return;
++    }
++
+     osSyncPrintf("ゼルダ共通データ初期化\n"); // "Zelda common data initalization"
+     SaveContext_Init();
+     gameState->running = false;
+diff --git a/soh/src/code/z_play.c b/soh/src/code/z_play.c
+index 729edd0e..b620996a 100644
+--- a/soh/src/code/z_play.c
++++ b/soh/src/code/z_play.c
+@@ -13,6 +13,7 @@
+ #include "soh/ResourceManagerHelpers.h"
+ #include "soh/SaveManager.h"
+ #include "soh/framebuffer_effects.h"
++#include "testing/ModTestHarness.h"
+ 
+ #include <time.h>
+ #include <assert.h>
+@@ -1679,6 +1680,7 @@ void Play_Main(GameState* thisx) {
+ 
+     if ((HREG(80) != 10) || (HREG(81) != 0)) {
+         Play_Update(play);
++        OotModTest_OnPlayUpdate(play);
+     }
+ 
+     PLAY_LOG(4583);

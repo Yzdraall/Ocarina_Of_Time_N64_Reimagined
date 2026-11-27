@@ -1,0 +1,74 @@
+# Copyrighted ROMs, disk images, and extracted asset archives (MANDATORY)
+*.z64
+*.n64
+*.v64
+*.rom
+*.ndd
+*.wad
+*.iso
+*.rvz
+*.gcm
+*.tgc
+*.cci
+*.nsp
+*.otr
+*.o2r
+
+# Local asset, ROM, and runtime directories
+/roms/
+/runtime_assets/
+/extracted/
+/Save/
+/logs/
+/captures/
+/benchmarks/
+/shader_cache/
+
+# Build outputs
+/build/
+/build-*/
+/out/
+/dist/
+/x64/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+compile_commands.json
+Makefile
+*.ninja
+.ninja_deps
+.ninja_log
+
+# Compiled binaries, objects, libraries, and shader blobs
+*.exe
+*.dll
+*.pdb
+*.ilk
+*.exp
+*.obj
+*.o
+*.lib
+*.a
+*.so
+*.dylib
+*.dxil
+*.cso
+*.spv
+
+# Runtime config / UI state / screenshots
+shipofharkinian.json
+imgui.ini
+*.png
+!docs/assets/*.png
+
+# IDE and OS files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+.DS_Store
+Thumbs.db

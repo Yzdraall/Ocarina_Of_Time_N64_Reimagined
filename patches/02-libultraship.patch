@@ -1,0 +1,342 @@
+diff --git a/include/fast/backends/gfx_direct3d_common.h b/include/fast/backends/gfx_direct3d_common.h
+index d5215c2..d3c324e 100644
+--- a/include/fast/backends/gfx_direct3d_common.h
++++ b/include/fast/backends/gfx_direct3d_common.h
+@@ -118,6 +118,9 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
+     FilteringMode GetTextureFilter() override;
+     void SetSrgbMode() override;
+     ImTextureID GetTextureById(int id) override;
++    void RequestFrameCapture();
++    bool ConsumeFrameCaptureRGBA8(uint32_t& outWidth, uint32_t& outHeight, std::vector<uint8_t>& outRgba);
++    bool CaptureFramebufferRGBA8(uint32_t& outWidth, uint32_t& outHeight, std::vector<uint8_t>& outRgba);
+ 
+     PFN_D3D11_CREATE_DEVICE mDX11CreateDevice;
+     Microsoft::WRL::ComPtr<ID3D11DeviceContext> mContext;
+@@ -190,6 +193,12 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
+     Microsoft::WRL::ComPtr<ID3D11Texture2D> mReadbackStaging;
+     uint32_t mReadbackStagingW = 0;
+     uint32_t mReadbackStagingH = 0;
++
++    bool mFrameCaptureRequested = false;
++    bool mFrameCaptureReady = false;
++    uint32_t mCapturedFrameW = 0;
++    uint32_t mCapturedFrameH = 0;
++    std::vector<uint8_t> mCapturedFrameRgba;
+ };
+ 
+ std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures& cc_features,
+diff --git a/src/fast/backends/gfx_direct3d11.cpp b/src/fast/backends/gfx_direct3d11.cpp
+index b986332..e2080dd 100644
+--- a/src/fast/backends/gfx_direct3d11.cpp
++++ b/src/fast/backends/gfx_direct3d11.cpp
+@@ -43,6 +43,7 @@
+ #include "nlohmann/json.hpp"
+ 
+ #include "fast/Fast3dWindow.h"
++#include "testing/PerfMetrics.h"
+ 
+ #define DEBUG_D3D 0
+ 
+@@ -688,6 +689,7 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
+ 
+         ThrowIfFailed(mDevice->CreateDepthStencilState(&depth_stencil_desc, mDepthStencilState.GetAddressOf()));
+         mContext->OMSetDepthStencilState(mDepthStencilState.Get(), 0);
++        OotPerf_RecordGpuStateBind();
+     }
+ 
+     if (mLastZmodeDecal != mCurrentZmodeDecal) {
+@@ -728,6 +730,7 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
+ 
+         ThrowIfFailed(mDevice->CreateRasterizerState(&rasterizer_desc, mRasterizerState.GetAddressOf()));
+         mContext->RSSetState(mRasterizerState.Get());
++        OotPerf_RecordGpuStateBind();
+     }
+ 
+     bool textures_changed = false;
+@@ -743,6 +746,7 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
+             if (mLastResourceViews[i].Get() != mTextures[mCurrentTextureIds[i]].resource_view.Get()) {
+                 mLastResourceViews[i] = mTextures[mCurrentTextureIds[i]].resource_view.Get();
+                 mContext->PSSetShaderResources(i, 1, mTextures[mCurrentTextureIds[i]].resource_view.GetAddressOf());
++                OotPerf_RecordGpuStateBind();
+ 
+                 if (mCurrentFilterMode == FILTER_THREE_POINT) {
+                     mPerDrawCbData.mTextures[i].width = mTextures[mCurrentTextureIds[i]].width;
+@@ -753,6 +757,7 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
+ 
+                 if (mLastSamplerStates[i].Get() != mTextures[mCurrentTextureIds[i]].sampler_state.Get()) {
+                     mLastSamplerStates[i] = mTextures[mCurrentTextureIds[i]].sampler_state.Get();
++                    OotPerf_RecordGpuStateBind();
+                 }
+             }
+             mContext->PSSetSamplers(i, 1, mTextures[mCurrentTextureIds[i]].sampler_state.GetAddressOf());
+@@ -800,10 +805,12 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
+         mContext->IASetInputLayout(mShaderProgram->input_layout.Get());
+         mContext->VSSetShader(mShaderProgram->vertex_shader.Get(), 0, 0);
+         mContext->PSSetShader(mShaderProgram->pixel_shader.Get(), 0, 0);
++        OotPerf_RecordGpuStateBind();
+ 
+         if (mLastBlendState.Get() != mShaderProgram->blend_state.Get()) {
+             mLastBlendState = mShaderProgram->blend_state.Get();
+             mContext->OMSetBlendState(mShaderProgram->blend_state.Get(), 0, 0xFFFFFFFF);
++            OotPerf_RecordGpuStateBind();
+         }
+     }
+ 
+@@ -813,6 +820,7 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
+     }
+ 
+     mContext->Draw(buf_vbo_num_tris * 3, 0);
++    OotPerf_RecordDrawCall();
+ }
+ 
+ void GfxRenderingAPIDX11::OnResize() {
+@@ -832,6 +840,10 @@ void GfxRenderingAPIDX11::StartFrame() {
+ }
+ 
+ void GfxRenderingAPIDX11::EndFrame() {
++    if (mFrameCaptureRequested) {
++        mFrameCaptureReady = CaptureFramebufferRGBA8(mCapturedFrameW, mCapturedFrameH, mCapturedFrameRgba);
++        mFrameCaptureRequested = false;
++    }
+     mContext->Flush();
+ }
+ 
+@@ -1239,6 +1251,97 @@ void GfxRenderingAPIDX11::SetSrgbMode() {
+     mSrgbMode = true;
+ }
+ 
++void GfxRenderingAPIDX11::RequestFrameCapture() {
++    mFrameCaptureRequested = true;
++    mFrameCaptureReady = false;
++}
++
++bool GfxRenderingAPIDX11::ConsumeFrameCaptureRGBA8(uint32_t& outWidth, uint32_t& outHeight,
++                                                     std::vector<uint8_t>& outRgba) {
++    if (!mFrameCaptureReady) {
++        return false;
++    }
++    outWidth = mCapturedFrameW;
++    outHeight = mCapturedFrameH;
++    outRgba = std::move(mCapturedFrameRgba);
++    mCapturedFrameW = 0;
++    mCapturedFrameH = 0;
++    mFrameCaptureReady = false;
++    return !outRgba.empty();
++}
++
++bool GfxRenderingAPIDX11::CaptureFramebufferRGBA8(uint32_t& outWidth, uint32_t& outHeight,
++                                                  std::vector<uint8_t>& outRgba) {
++    if (mFrameBuffers.empty()) {
++        return false;
++    }
++
++    const int targetFbId = 0;
++    FramebufferDX11& fb = mFrameBuffers[targetFbId];
++    TextureData& td = mTextures[fb.texture_id];
++    if (!td.texture) {
++        return false;
++    }
++
++    D3D11_TEXTURE2D_DESC srcDesc{};
++    td.texture->GetDesc(&srcDesc);
++    if (srcDesc.Width == 0 || srcDesc.Height == 0) {
++        return false;
++    }
++
++    ComPtr<ID3D11Texture2D> sourceTex = td.texture;
++    if (srcDesc.SampleDesc.Count > 1) {
++        D3D11_TEXTURE2D_DESC resolvedDesc = srcDesc;
++        resolvedDesc.SampleDesc.Count = 1;
++        resolvedDesc.SampleDesc.Quality = 0;
++        resolvedDesc.Usage = D3D11_USAGE_DEFAULT;
++        resolvedDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++        ComPtr<ID3D11Texture2D> resolved;
++        if (FAILED(mDevice->CreateTexture2D(&resolvedDesc, nullptr, resolved.GetAddressOf()))) {
++            return false;
++        }
++        mContext->ResolveSubresource(resolved.Get(), 0, td.texture.Get(), 0, srcDesc.Format);
++        sourceTex = resolved;
++    }
++
++    if (!mReadbackStaging || mReadbackStagingW != srcDesc.Width || mReadbackStagingH != srcDesc.Height) {
++        mReadbackStaging.Reset();
++        D3D11_TEXTURE2D_DESC stDesc{};
++        stDesc.Width = srcDesc.Width;
++        stDesc.Height = srcDesc.Height;
++        stDesc.MipLevels = 1;
++        stDesc.ArraySize = 1;
++        stDesc.Format = srcDesc.Format;
++        stDesc.SampleDesc.Count = 1;
++        stDesc.Usage = D3D11_USAGE_STAGING;
++        stDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++        if (FAILED(mDevice->CreateTexture2D(&stDesc, nullptr, mReadbackStaging.GetAddressOf()))) {
++            return false;
++        }
++        mReadbackStagingW = srcDesc.Width;
++        mReadbackStagingH = srcDesc.Height;
++    }
++
++    mContext->CopyResource(mReadbackStaging.Get(), sourceTex.Get());
++
++    D3D11_MAPPED_SUBRESOURCE mapped{};
++    if (FAILED(mContext->Map(mReadbackStaging.Get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
++        return false;
++    }
++
++    outWidth = srcDesc.Width;
++    outHeight = srcDesc.Height;
++    outRgba.resize(static_cast<size_t>(outWidth) * outHeight * 4);
++    const uint8_t* srcBase = static_cast<const uint8_t*>(mapped.pData);
++    for (uint32_t y = 0; y < outHeight; ++y) {
++        const uint8_t* row = srcBase + static_cast<size_t>(y) * mapped.RowPitch;
++        memcpy(outRgba.data() + static_cast<size_t>(y) * outWidth * 4, row, static_cast<size_t>(outWidth) * 4);
++    }
++
++    mContext->Unmap(mReadbackStaging.Get(), 0);
++    return true;
++}
++
+ #define RAND_NOISE "((random(float3(floor(screenSpace.xy * noise_scale), noise_frame)) + 1.0) / 2.0)"
+ 
+ static const char* prism_shader_item_to_str(uint32_t item, bool with_alpha, bool only_alpha, bool inputs_have_alpha,
+diff --git a/src/fast/backends/gfx_dxgi.cpp b/src/fast/backends/gfx_dxgi.cpp
+index 09c04da..90eefbd 100644
+--- a/src/fast/backends/gfx_dxgi.cpp
++++ b/src/fast/backends/gfx_dxgi.cpp
+@@ -34,6 +34,7 @@
+ #include "fast/backends/gfx_screen_config.h"
+ #include "fast/interpreter.h"
+ #include "fast/Fast3dGui.h"
++#include "testing/PerfMetrics.h"
+ 
+ #define DECLARE_GFX_DXGI_FUNCTIONS
+ #include "fast/backends/gfx_dxgi.h"
+@@ -605,7 +606,7 @@ void GfxWindowBackendDXGI::Init(const char* game_name, const char* gfx_api_name,
+ 
+     LoadDxgi();
+ 
+-    ShowWindow(h_wnd, SW_SHOW);
++    ShowWindow(h_wnd, OotPerf_IsHeadlessMode() ? SW_SHOWNOACTIVATE : SW_SHOW);
+     UpdateWindow(h_wnd);
+ 
+     // Get refresh rate
+@@ -789,6 +790,13 @@ static uint64_t qpc_to_100ns(uint64_t qpc) {
+ }
+ 
+ bool GfxWindowBackendDXGI::IsFrameReady() {
++    if (OotPerf_IsHeadlessMode()) {
++        mPendingFrameStats.clear();
++        mFrameStats.clear();
++        mDroppedFrame = false;
++        return true;
++    }
++
+     DXGI_FRAME_STATISTICS stats;
+     if (swap_chain->GetFrameStatistics(&stats) == S_OK &&
+         (stats.SyncRefreshCount != 0 || stats.SyncQPCTime.QuadPart != 0ULL)) {
+@@ -915,6 +923,17 @@ bool GfxWindowBackendDXGI::IsFrameReady() {
+ }
+ 
+ void GfxWindowBackendDXGI::SwapBuffersBegin() {
++    if (OotPerf_IsHeadlessMode()) {
++        mVsyncEnabled = 0;
++        LARGE_INTEGER t;
++        QueryPerformanceCounter(&t);
++        t.QuadPart = qpc_to_100ns(t.QuadPart);
++        mPreviousPresentTime = t;
++        ThrowIfFailed(swap_chain->Present(0, mTearingSupport ? DXGI_PRESENT_ALLOW_TEARING : 0));
++        mDroppedFrame = false;
++        return;
++    }
++
+     // mLengthInVsyncFrames (now mVsyncEnabled) was used as present interval. Present interval >1 (aka fractional
+     // V-Sync) breaks VRR and introduces even more input lag than capping via normal V-Sync does. Get the present
+     // interval the user wants instead (V-Sync toggle).
+diff --git a/src/fast/interpreter.cpp b/src/fast/interpreter.cpp
+index 730b6f2..e287ef3 100644
+--- a/src/fast/interpreter.cpp
++++ b/src/fast/interpreter.cpp
+@@ -37,6 +37,7 @@
+ #include "ship/utils/Utils.h"
+ #include "ship/Context.h"
+ #include "ship/config/ConsoleVariable.h"
++#include "testing/PerfMetrics.h"
+ 
+ #include "libultraship/libultra/os.h"
+ 
+@@ -1483,6 +1484,7 @@ void Interpreter::CalculateNormalDir(const F3DLight_t* light, float coeffs[3]) {
+ }
+ 
+ void Interpreter::GfxSpMatrix(uint8_t parameters, const int32_t* addr) {
++    OotPerf_RecordRdpStateChange();
+     float matrix[4][4];
+ 
+     if (auto it = mCurMtxReplacements->find((Mtx*)addr); it != mCurMtxReplacements->end()) {
+@@ -2285,6 +2287,7 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
+ }
+ 
+ void Interpreter::GfxSpGeometryMode(uint32_t clear, uint32_t set) {
++    OotPerf_RecordRdpStateChange();
+     mRsp->geometry_mode &= ~clear;
+     mRsp->geometry_mode |= set;
+ }
+@@ -2465,6 +2468,7 @@ void Interpreter::GfxDpSetScissor(uint32_t mode, uint32_t ulx, uint32_t uly, uin
+ 
+ void Interpreter::GfxDpSetTextureImage(uint32_t format, uint32_t size, uint32_t width, const char* texPath,
+                                        uint32_t texFlags, RawTexMetadata rawTexMetdata, const void* addr) {
++    OotPerf_RecordRdpStateChange();
+     // fprintf(stderr, "GfxDpSetTextureImage: %s (width=%d; size=0x%X)\n",
+     //         rawTexMetdata.resource ? rawTexMetdata.resource->GetInitData()->Path.c_str() : nullptr, width, size);
+     mRdp->texture_to_load.addr = (const uint8_t*)addr;
+@@ -2477,6 +2481,7 @@ void Interpreter::GfxDpSetTextureImage(uint32_t format, uint32_t size, uint32_t
+ void Interpreter::GfxDpSetTile(uint8_t fmt, uint32_t siz, uint32_t line, uint32_t tmem, uint8_t tile, uint32_t palette,
+                                uint32_t cmt, uint32_t maskt, uint32_t shiftt, uint32_t cms, uint32_t masks,
+                                uint32_t shifts) {
++    OotPerf_RecordRdpStateChange();
+     // OTRTODO:
+     // SUPPORT_CHECK(tmem == 0 || tmem == 256);
+ 
+@@ -2756,6 +2761,7 @@ static void GfxDpSetCombineMode(uint32_t rgb, uint32_t alpha) {
+ }*/
+ 
+ void Interpreter::GfxDpSetCombineMode(uint32_t rgb, uint32_t alpha, uint32_t rgb_cyc2, uint32_t alpha_cyc2) {
++    OotPerf_RecordRdpStateChange();
+     mRdp->combine_mode = rgb | (alpha << 16) | ((uint64_t)rgb_cyc2 << 28) | ((uint64_t)alpha_cyc2 << 44);
+ }
+ 
+@@ -3099,6 +3105,7 @@ void Interpreter::GfxSpSetOtherMode(uint32_t shift, uint32_t num_bits, uint64_t
+ }
+ 
+ void Interpreter::GfxDpSetOtherMode(uint32_t h, uint32_t l) {
++    OotPerf_RecordRdpStateChange();
+     mRdp->other_mode_h = h;
+     mRdp->other_mode_l = l;
+ }
+diff --git a/src/ship/Context.cpp b/src/ship/Context.cpp
+index 28a211f..ce5f76e 100644
+--- a/src/ship/Context.cpp
++++ b/src/ship/Context.cpp
+@@ -518,6 +518,10 @@ std::string Context::GetAppBundlePath() {
+ #endif
+ 
+ #ifdef _WIN32
++    if (const char* fpath = std::getenv("SHIP_HOME"); fpath != nullptr && fpath[0] != '\0') {
++        return std::string(fpath);
++    }
++
+     std::wstring progpath(MAX_PATH, '\0');
+ 
+     int len = GetModuleFileNameW(NULL, &progpath[0], progpath.size());
+@@ -571,6 +575,12 @@ std::string Context::GetAppDirectoryPath(const std::string& appName) {
+     }
+ #endif
+ 
++#if defined(_WIN32)
++    if (const char* fpath = std::getenv("SHIP_HOME"); fpath != nullptr && fpath[0] != '\0') {
++        return std::string(fpath);
++    }
++#endif
++
+ #if defined(__linux__)
+     char* fpath = std::getenv("SHIP_HOME");
+     if (fpath != NULL) {

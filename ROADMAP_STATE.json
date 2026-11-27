@@ -1,0 +1,107 @@
+{
+  "project": "Ocarina_Of_Time_N64_Reimagined",
+  "repository_origin": "https://github.com/Yzdraall/Ocarina_Of_Time_N64_Reimagined.git",
+  "upstream_base": {
+    "repo": "https://github.com/HarbourMasters/Shipwright.git",
+    "path": "external/Shipwright",
+    "tag": "9.3.1",
+    "commit": "f0599f96f8d442f26d0fa1c5cedafddacd56633f",
+    "patches": [
+      "patches/01-shipwright.patch",
+      "patches/02-libultraship.patch"
+    ],
+    "submodules": {
+      "libultraship": "da6daf1a50a5e46d6641408d52227e31e85e46df",
+      "torch": "2ab12fe9660aec04e02ee89fe81baed304a1a1d6"
+    }
+  },
+  "toolchain": {
+    "os": "Windows x64",
+    "generator": "Ninja",
+    "compiler": "MSVC 19.51 x64 (detected dynamically via vswhere.exe)",
+    "shader_compiler": "dxc.exe (Windows SDK 10.0.26100.0) / D3DCompile",
+    "graphics_api_primary": "Direct3D 11 (libultraship Fast3D DX11/DXGI engine backend, Intel(R) Iris(R) Xe Graphics FL=0xB100, RGBA16F=OK, D32_FLOAT=OK, MSAA8x=YES)",
+    "hardware_audited": {
+      "cpu": "13th Gen Intel Core i5-1335U (10C/12T, SSE4.1 + AVX2)",
+      "gpu": "Intel(R) Iris(R) Xe Graphics"
+    }
+  },
+  "validated_rom": {
+    "edition": "Legend of Zelda, The - Ocarina of Time (Europe) (En,Fr,De)",
+    "game_id": "NZLP",
+    "sha1": "328a1f1beba30ce5e178f031662019eb32c5f3b5",
+    "rom_bytes": 33554432,
+    "security_audit": "PASS (Defender CLI exit=0, ZipArchive in-memory ZipSlip/size/ext PASS, magic 80 37 12 40 PASS, SHA-1 PASS)",
+    "runtime_archives": {
+      "oot_o2r_bytes": 33153869,
+      "soh_o2r_bytes": 4447727
+    }
+  },
+  "profiles": {
+    "Profile_Perf": {
+      "target_fps": 120,
+      "framebuffer": "RGBA16F + D32_FLOAT Reversed-Z (target M4)",
+      "msaa": "Off",
+      "alpha_to_coverage": false,
+      "gtao": false,
+      "anisotropic_max": 4,
+      "max_dynamic_point_lights": 8,
+      "shadow_map_resolution": 512,
+      "tonemap": "AgX (pre-HUD, target M4)"
+    },
+    "Profile_Ultra": {
+      "target_fps": 120,
+      "framebuffer": "RGBA16F + D32_FLOAT Reversed-Z (target M4)",
+      "msaa": "8x",
+      "alpha_to_coverage": true,
+      "gtao": true,
+      "anisotropic_max": 16,
+      "max_dynamic_point_lights": 32,
+      "shadow_map_resolution": 2048,
+      "tonemap": "AgX (pre-HUD, target M4)"
+    }
+  },
+  "milestones": {
+    "M0": {
+      "name": "Audit du Workspace & Initialisation du Socle Natif",
+      "status": "VALIDATED",
+      "completed_steps": [
+        "git_init_and_remote",
+        "strict_gitignore_and_gitattributes",
+        "shipwright_9_3_1_submodule_pinned_clean",
+        "portable_toolchain_vcpkg_and_patch_scripts",
+        "safe_rom_zip_security_audit_and_extraction",
+        "runtime_assets_oot_o2r_and_soh_o2r_generated",
+        "hardware_profiles_and_cli_foundation",
+        "full_soh_engine_relwithdebinfo_and_release_build",
+        "m0_smoke_and_soh_mod_test_m0_verified"
+      ],
+      "verification": {
+        "oot_m0_smoke_test_relwithdebinfo": "PASS (exit=0)",
+        "oot_m0_smoke_test_release": "PASS (exit=0)",
+        "soh_mod_test_m0_relwithdebinfo": "PASS (HasOriginal=YES ProfilePerf=OK ProfileUltra=OK, exit=0)",
+        "soh_mod_test_m0_release": "PASS (HasOriginal=YES ProfilePerf=OK ProfileUltra=OK, exit=0)"
+      }
+    },
+    "M1": {
+      "name": "Harnais de Test Déterministe, Profiling & Baseline (--mod-test=m1)",
+      "status": "IN_PROGRESS"
+    },
+    "M2": {
+      "name": "Optimisations Moteur, CPU & Pipeline F3DEX2 (--mod-test=m2)",
+      "status": "PENDING"
+    },
+    "M3": {
+      "name": "Interpolation Haute Fréquence & Widescreen Géométrique (--mod-test=m3)",
+      "status": "PENDING"
+    },
+    "M4": {
+      "name": "Refonte Graphique Bas Niveau (--mod-test=m4)",
+      "status": "PENDING"
+    },
+    "M5": {
+      "name": "Caméra Native, Ergonomie Utile & Validation Finale (--mod-test=all)",
+      "status": "PENDING"
+    }
+  }
+}
