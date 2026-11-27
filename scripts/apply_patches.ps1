@@ -21,8 +21,12 @@ foreach ($t in $targets) {
     }
 
     # Check if already applied
-    & git -C $t.Repo apply --reverse --check $t.Patch 2>$null
-    if ($LASTEXITCODE -eq 0) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    & git -C $t.Repo apply --reverse --check $t.Patch 2>&1 | Out-Null
+    $isApplied = ($LASTEXITCODE -eq 0)
+    $ErrorActionPreference = $prevEap
+    if ($isApplied) {
         Write-Host "[apply_patches] $($t.Name): patch already applied."
         continue
     }

@@ -85,11 +85,29 @@
     },
     "M1": {
       "name": "Harnais de Test Déterministe, Profiling & Baseline (--mod-test=m1)",
-      "status": "IN_PROGRESS"
+      "status": "VALIDATED",
+      "profile_tested": "Profile_Perf",
+      "frames_per_scene": 300,
+      "r_update_rate_20hz_invariant": true,
+      "scenes": [
+        { "slug": "kokiri_forest", "avg_frame_ms": 3.367, "p99_frame_ms": 6.019, "cpu_sim_ms": 1.396, "gpu_submit_ms": 1.923, "draw_calls": 221.5, "rdp_state_changes": 2070.7, "gpu_state_binds": 380.0, "heap_bytes_delta": 651264, "capture_valid": true },
+        { "slug": "hyrule_field", "avg_frame_ms": 4.054, "p99_frame_ms": 7.198, "cpu_sim_ms": 2.020, "gpu_submit_ms": 1.983, "draw_calls": 159.9, "rdp_state_changes": 1986.6, "gpu_state_binds": 343.9, "heap_bytes_delta": 49152, "capture_valid": true },
+        { "slug": "market_day", "avg_frame_ms": 3.851, "p99_frame_ms": 7.410, "cpu_sim_ms": 1.748, "gpu_submit_ms": 2.054, "draw_calls": 193.4, "rdp_state_changes": 2199.6, "gpu_state_binds": 317.4, "heap_bytes_delta": -2138112, "capture_valid": true },
+        { "slug": "fire_temple", "avg_frame_ms": 3.102, "p99_frame_ms": 6.974, "cpu_sim_ms": 1.575, "gpu_submit_ms": 1.474, "draw_calls": 173.3, "rdp_state_changes": 1417.7, "gpu_state_binds": 270.1, "heap_bytes_delta": -16936960, "capture_valid": true },
+        { "slug": "water_temple", "avg_frame_ms": 4.116, "p99_frame_ms": 6.891, "cpu_sim_ms": 2.100, "gpu_submit_ms": 1.965, "draw_calls": 202.1, "rdp_state_changes": 1682.9, "gpu_state_binds": 389.6, "heap_bytes_delta": -221184, "capture_valid": true },
+        { "slug": "ganons_castle", "avg_frame_ms": 2.956, "p99_frame_ms": 5.346, "cpu_sim_ms": 1.591, "gpu_submit_ms": 1.317, "draw_calls": 136.3, "rdp_state_changes": 915.2, "gpu_state_binds": 220.3, "heap_bytes_delta": -217088, "capture_valid": true }
+      ],
+      "room_cycle_leak_test": {
+        "rooms_tested": 20,
+        "warmup_private_bytes": 752652288,
+        "end_private_bytes": 755408896,
+        "delta_bytes": 2756608,
+        "passed": true
+      }
     },
     "M2": {
       "name": "Optimisations Moteur, CPU & Pipeline F3DEX2 (--mod-test=m2)",
-      "status": "PENDING"
+      "status": "IN_PROGRESS"
     },
     "M3": {
       "name": "Interpolation Haute Fréquence & Widescreen Géométrique (--mod-test=m3)",

@@ -28,3 +28,19 @@
 - `scripts/` : Scripts PowerShell portables (détection `vswhere`, audit sécurité `.zip`, extraction `runtime_assets/`, `vcpkg` partagé, build CMake+Ninja, gestion des patchs, garde-fou hygiène Git).
 - `roms/` *(ignoré)* : ROM personnelle validée cryptographiquement (`oot_base.z64`).
 - `runtime_assets/` *(ignoré)* : Archives `.o2r` (`oot.o2r`, `soh.o2r`) et `assets/` générées localement.
+
+## 4. Baseline M1 (`x64\Release\soh.exe --mod-test=m1 --headless-bench --capture-dir=captures/m1`)
+Mesures sur 300 frames par scène en `Profile_Perf` (1280×720, `Intel(R) Iris(R) Xe Graphics`, invariant `R_UPDATE_RATE == 3`) :
+
+| Scène | `avg_ms` | `p99_ms` | `cpu_ms` | `gpu_ms` | Draws/f | RDP chg/f | GPU binds/f | `heap_delta` (B) | Capture PNG |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `kokiri_forest` | 3.367 | 6.019 | 1.396 | 1.923 | 221.5 | 2070.7 | 380.0 | +651264 | PASS (1.78 MB) |
+| `hyrule_field` | 4.054 | 7.198 | 2.020 | 1.983 | 159.9 | 1986.6 | 343.9 | +49152 | PASS (1.75 MB) |
+| `market_day` | 3.851 | 7.410 | 1.748 | 2.054 | 193.4 | 2199.6 | 317.4 | -2138112 | PASS (1.77 MB) |
+| `fire_temple` | 3.102 | 6.974 | 1.575 | 1.474 | 173.3 | 1417.7 | 270.1 | -16936960 | PASS (933 KB) |
+| `water_temple` | 4.116 | 6.891 | 2.100 | 1.965 | 202.1 | 1682.9 | 389.6 | -221184 | PASS (684 KB) |
+| `ganons_castle` | 2.956 | 5.346 | 1.591 | 1.317 | 136.3 | 915.2 | 220.3 | -217088 | PASS (993 KB) |
+
+- **Test de fuite 20 salles consécutives** : `warmup = 752,652,288 B`, `end = 755,408,896 B`, `delta = +2,756,608 B` (`PASS`).
+- **Point d'attention M2** : ~915 à 2200 changements d'état RDP et ~220 à 390 binds GPU par frame pour seulement ~136 à 222 draw calls — gros potentiel de réduction via déduplication d'état F3DEX2 et batching dans `Fast::Interpreter` & `GfxRenderingAPIDX11`.
+
