@@ -12,21 +12,22 @@ New-Item -ItemType Directory -Force -Path $patchesDir | Out-Null
 $shipRepo = Join-Path $repoRoot 'external\Shipwright'
 $lusRepo = Join-Path $repoRoot 'external\Shipwright\libultraship'
 
-$shipDiff = & git -C $shipRepo diff --binary --ignore-submodules
-if ($LASTEXITCODE -ne 0) { throw "git diff failed in external/Shipwright" }
-$shipPatch = Join-Path $patchesDir '01-shipwright.patch'
-if ($shipDiff) {
-    [System.IO.File]::WriteAllText($shipPatch, (($shipDiff -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
-    Write-Host "[export_patches] Wrote patches/01-shipwright.patch ($(([IO.FileInfo]$shipPatch).Length) bytes)"
+# git writes the patch itself (--output): capturing `git diff` through PowerShell would decode it with the console
+# code page and corrupt every non-ASCII byte (e.g. the Japanese debug strings in Shipwright's C sources).
+function Export-SubmoduleDiff([string]$repo, [string]$patchPath, [string[]]$extraArgs) {
+    $tmp = "$patchPath.tmp"
+    & git -C $repo diff --binary @extraArgs "--output=$tmp"
+    if ($LASTEXITCODE -ne 0) { throw "git diff failed in $repo" }
+    if ((Get-Item -LiteralPath $tmp).Length -eq 0) {
+        Remove-Item -LiteralPath $tmp -Force
+        return
+    }
+    Move-Item -LiteralPath $tmp -Destination $patchPath -Force
+    Write-Host "[export_patches] Wrote patches/$(Split-Path $patchPath -Leaf) ($(([IO.FileInfo]$patchPath).Length) bytes)"
 }
 
-$lusDiff = & git -C $lusRepo diff --binary
-if ($LASTEXITCODE -ne 0) { throw "git diff failed in libultraship" }
-$lusPatch = Join-Path $patchesDir '02-libultraship.patch'
-if ($lusDiff) {
-    [System.IO.File]::WriteAllText($lusPatch, (($lusDiff -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
-    Write-Host "[export_patches] Wrote patches/02-libultraship.patch ($(([IO.FileInfo]$lusPatch).Length) bytes)"
-}
+Export-SubmoduleDiff $shipRepo (Join-Path $patchesDir '01-shipwright.patch') @('--ignore-submodules')
+Export-SubmoduleDiff $lusRepo (Join-Path $patchesDir '02-libultraship.patch') @()
 
 if ($ResetSubmodules) {
     & git -C $lusRepo checkout -- .

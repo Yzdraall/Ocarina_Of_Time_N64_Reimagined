@@ -8,7 +8,14 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(OOT_BUILD_ENGINE "Build full Shipwright soh.exe engine target" ON)
-option(OOT_ENABLE_AVX2 "Enable AVX2 SIMD fast paths on x86_64 CPUs" ON)
+# Shipwright enables /GL + /LTCG on soh in Release. On this 16 GB machine a single-threaded LTCG link of soh.exe
+# takes ~55 min and a parallel one can run out of memory, so iteration builds keep it off; benchmark parity
+# builds (same flags as the recorded M1 reference) configure with -DOOT_ENABLE_LTCG=ON.
+option(OOT_ENABLE_LTCG "Keep Shipwright's whole-program optimization (/GL + /LTCG) on soh in Release" OFF)
+
+# Serialize the memory-heavy link steps; compiles stay parallel.
+set_property(GLOBAL APPEND PROPERTY JOB_POOLS link_pool=1)
+set(CMAKE_JOB_POOL_LINK link_pool)
 
 if(WIN32)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -27,8 +34,6 @@ add_library(oot_reimagined_core STATIC
     src/cli/ModTestArgs.h
     src/gpu/ShaderDiskCache.cpp
     src/gpu/ShaderDiskCache.h
-    src/sim/SimdMath.cpp
-    src/sim/SimdMath.h
     src/testing/PerfMetrics.cpp
     src/testing/PerfMetrics.h
 )
@@ -40,9 +45,6 @@ target_include_directories(oot_reimagined_core PUBLIC
 if(MSVC)
     target_compile_definitions(oot_reimagined_core PRIVATE WIN32_LEAN_AND_MEAN)
     target_compile_options(oot_reimagined_core PRIVATE /utf-8 /W4 /permissive-)
-    if(OOT_ENABLE_AVX2)
-        target_compile_options(oot_reimagined_core PRIVATE /arch:AVX2)
-    endif()
 endif()
 
 if(WIN32)
@@ -85,13 +87,13 @@ if(OOT_BUILD_ENGINE)
         target_link_libraries(libultraship PUBLIC oot_reimagined_core)
     endif()
 
+    if(TARGET soh AND NOT OOT_ENABLE_LTCG)
+        set_target_properties(soh PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE FALSE)
+    endif()
+
     # Compile full engine harness & PNG capture directly into the real soh.exe binary
     if(TARGET soh)
         target_sources(soh PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/sim/SpatialHashCollision.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/sim/SpatialHashCollision.h
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/streaming/RoomPrefetch.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/streaming/RoomPrefetch.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/testing/ModTestHarness.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/testing/ModTestHarness.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/testing/PngCapture.cpp

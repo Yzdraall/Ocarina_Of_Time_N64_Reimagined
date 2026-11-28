@@ -3,9 +3,6 @@
 #include "cli/ModTestArgs.h"
 #include "core/HardwareProfiles.h"
 #include "gpu/ShaderDiskCache.h"
-#include "sim/SimdMath.h"
-#include "sim/SpatialHashCollision.h"
-#include "streaming/RoomPrefetch.h"
 #include "testing/PerfMetrics.h"
 #include "testing/PngCapture.h"
 
@@ -68,6 +65,9 @@ constexpr int32_t kStressTestEntrances[] = {
     ENTR_WATER_TEMPLE_ENTRANCE,
 };
 
+constexpr uint32_t kHarnessRngSeed = 0x00700764;
+constexpr uint32_t kCaptureSceneGameplayFrame = 150;
+
 enum class HarnessPhase {
     Inactive = 0,
     M0Verify,
@@ -91,17 +91,19 @@ struct HarnessState {
     uint32_t phaseFrame = 0;
     uint32_t warmupFrames = 25;
     bool pendingSceneTransition = false;
+    bool captureArmed = false;
     bool capturedCurrentScene = false;
+    uint32_t sceneInitGameplayFrame = 0; // play->gameplayFrames at the end of the current scene's Play_Init
+    uint32_t captureSceneGameplayFrame = 0;
     bool currentSceneCaptureValid = false;
     std::string currentSceneCapturePath;
     uint64_t sceneStartHeapBytes = 0;
     std::vector<oot::testing::FramePerfSample> sceneSamples;
     std::vector<oot::testing::SceneBenchResult> sceneResults;
 
-    // M2 subsystem validations
-    bool simdSelfTestOk = true;
-    bool collisionParityOk = true;
-    bool sceneCollisionChecked = false;
+    std::vector<uint32_t> sceneCaptureFrames; // scene gameplay frame of each reference capture
+
+    // M2: KaleidoScope 1-frame pause validation
     bool pauseTriggered = false;
     bool pauseCaptureDone = false;
     bool pauseCaptureValid = false;
@@ -178,7 +180,7 @@ void ApplyDeterministicSaveState(const ReferenceSceneSpec& spec) {
     gSaveContext.eventChkInf[1] |= 0xFFFF;
     gSaveContext.eventChkInf[2] |= 0xFFFF;
     gSaveContext.eventChkInf[3] |= 0xFFFF;
-    Rand_Seed(0x00700764);
+    Rand_Seed(kHarnessRngSeed);
 }
 
 bool ArmActiveFramebufferCapture() {
@@ -231,6 +233,37 @@ bool CaptureActiveFramebufferToPng(const std::string& path, double& outMean, dou
     return oot::testing::ValidateCapturedRgba8Image(w, h, rgba.data(), outMean, outStdDev);
 }
 
+void WriteScenesJson(std::ofstream& out) {
+    out << "  \"scenes\": [\n";
+    for (size_t i = 0; i < g_harness.sceneResults.size(); ++i) {
+        const auto& r = g_harness.sceneResults[i];
+        const uint32_t captureFrame = i < g_harness.sceneCaptureFrames.size() ? g_harness.sceneCaptureFrames[i] : 0;
+        out << "    {\n";
+        out << "      \"slug\": \"" << r.slug << "\",\n";
+        out << "      \"entrance_index\": " << r.entranceIndex << ",\n";
+        out << "      \"frames\": " << r.frameCount << ",\n";
+        out << "      \"avg_frame_ms\": " << r.avgFrameMs << ",\n";
+        out << "      \"p99_frame_ms\": " << r.p99FrameMs << ",\n";
+        out << "      \"cpu_sim_ms\": " << r.avgCpuSimMs << ",\n";
+        out << "      \"gpu_submit_ms\": " << r.avgGpuSubmitMs << ",\n";
+        out << "      \"draw_calls\": " << r.avgDrawCalls << ",\n";
+        out << "      \"rdp_state_changes\": " << r.avgRdpStateChanges << ",\n";
+        out << "      \"gpu_state_binds\": " << r.avgGpuStateBinds << ",\n";
+        out << "      \"heap_bytes_delta\": " << r.heapBytesDelta << ",\n";
+        out << "      \"capture_scene_frame\": " << captureFrame << ",\n";
+        out << "      \"capture_valid\": " << (r.captureValid ? "true" : "false") << "\n";
+        out << "    }" << (i + 1 < g_harness.sceneResults.size() ? "," : "") << "\n";
+    }
+    out << "  ],\n";
+    out << "  \"room_cycle_leak_test\": {\n";
+    out << "    \"rooms_tested\": " << HarnessState::kTotalStressRooms << ",\n";
+    out << "    \"warmup_private_bytes\": " << g_harness.stressBaselineBytes << ",\n";
+    out << "    \"end_private_bytes\": " << g_harness.stressEndBytes << ",\n";
+    out << "    \"delta_bytes\": " << g_harness.stressDeltaBytes << ",\n";
+    out << "    \"passed\": " << (g_harness.stressPassed ? "true" : "false") << "\n";
+    out << "  }\n";
+}
+
 void WriteM1BaselineJson() {
     std::error_code ec;
     if (g_harness.benchmarkJsonPath.has_parent_path()) {
@@ -248,39 +281,65 @@ void WriteM1BaselineJson() {
     out << "  \"profile\": \"" << oot::core::GetActiveProfileConfig().name << "\",\n";
     out << "  \"r_update_rate_20hz_invariant\": " << (g_harness.determinism20HzOk ? "true" : "false") << ",\n";
     out << "  \"frames_per_scene\": " << g_harness.args.benchFramesPerScene << ",\n";
-    out << "  \"scenes\": [\n";
-    for (size_t i = 0; i < g_harness.sceneResults.size(); ++i) {
-        const auto& r = g_harness.sceneResults[i];
-        out << "    {\n";
-        out << "      \"slug\": \"" << r.slug << "\",\n";
-        out << "      \"entrance_index\": " << r.entranceIndex << ",\n";
-        out << "      \"frames\": " << r.frameCount << ",\n";
-        out << "      \"avg_frame_ms\": " << r.avgFrameMs << ",\n";
-        out << "      \"p99_frame_ms\": " << r.p99FrameMs << ",\n";
-        out << "      \"cpu_sim_ms\": " << r.avgCpuSimMs << ",\n";
-        out << "      \"gpu_submit_ms\": " << r.avgGpuSubmitMs << ",\n";
-        out << "      \"draw_calls\": " << r.avgDrawCalls << ",\n";
-        out << "      \"rdp_state_changes\": " << r.avgRdpStateChanges << ",\n";
-        out << "      \"gpu_state_binds\": " << r.avgGpuStateBinds << ",\n";
-        out << "      \"heap_bytes_delta\": " << r.heapBytesDelta << ",\n";
-        out << "      \"capture_valid\": " << (r.captureValid ? "true" : "false") << "\n";
-        out << "    }" << (i + 1 < g_harness.sceneResults.size() ? "," : "") << "\n";
-    }
-    out << "  ],\n";
-    out << "  \"room_cycle_leak_test\": {\n";
-    out << "    \"rooms_tested\": " << HarnessState::kTotalStressRooms << ",\n";
-    out << "    \"warmup_private_bytes\": " << g_harness.stressBaselineBytes << ",\n";
-    out << "    \"end_private_bytes\": " << g_harness.stressEndBytes << ",\n";
-    out << "    \"delta_bytes\": " << g_harness.stressDeltaBytes << ",\n";
-    out << "    \"passed\": " << (g_harness.stressPassed ? "true" : "false") << "\n";
-    out << "  }\n";
+    WriteScenesJson(out);
     out << "}\n";
     out.flush();
 }
 
-void WriteM2OptimizedJson(const oot::gpu::ShaderDiskCacheStats& shaderStats, bool diskCacheExists,
-                          uint64_t diskCacheBytes, uint64_t totalRdpDeduped, uint64_t totalRingNoOverwrite,
-                          uint64_t totalRingDiscard, uint64_t prefetchedRooms, uint64_t prefetchedAssets) {
+void PrintScenesTable() {
+    std::printf("%-15s | %8s | %8s | %8s | %8s | %6s | %7s | %7s | %10s | %5s | %s\n", "Scene", "avg_ms", "p99_ms",
+                "cpu_ms", "gpu_ms", "draws", "rdp_chg", "binds", "heap_delta", "frame", "PNG");
+    std::printf("---------------------------------------------------------------------------------------------------"
+                "-----------------------\n");
+    for (size_t i = 0; i < g_harness.sceneResults.size(); ++i) {
+        const auto& r = g_harness.sceneResults[i];
+        const uint32_t captureFrame = i < g_harness.sceneCaptureFrames.size() ? g_harness.sceneCaptureFrames[i] : 0;
+        std::printf("%-15s | %8.3f | %8.3f | %8.3f | %8.3f | %6.1f | %7.1f | %7.1f | %10lld | %5u | %s\n",
+                    r.slug.c_str(), r.avgFrameMs, r.p99FrameMs, r.avgCpuSimMs, r.avgGpuSubmitMs, r.avgDrawCalls,
+                    r.avgRdpStateChanges, r.avgGpuStateBinds, static_cast<long long>(r.heapBytesDelta), captureFrame,
+                    r.captureValid ? "PASS" : "FAIL");
+    }
+}
+
+void PrintLeakAndDeterminism() {
+    std::printf("20-Room Leak Test: warmup=%llu B, end=%llu B, delta=%lld B -> %s\n",
+                static_cast<unsigned long long>(g_harness.stressBaselineBytes),
+                static_cast<unsigned long long>(g_harness.stressEndBytes),
+                static_cast<long long>(g_harness.stressDeltaBytes), g_harness.stressPassed ? "PASS" : "FAIL");
+    std::printf("20 Hz Simulation Invariant (R_UPDATE_RATE == 3): %s\n", g_harness.determinism20HzOk ? "PASS" : "FAIL");
+}
+
+void PrintM1SummaryTable() {
+    std::printf("\n=== M1 BASELINE BENCHMARK SUMMARY (%s) ===\n", oot::core::GetActiveProfileConfig().name);
+    PrintScenesTable();
+    PrintLeakAndDeterminism();
+    std::printf("\n");
+    std::fflush(stdout);
+}
+
+bool AllCapturesAtDeterministicFrame() {
+    if (g_harness.sceneCaptureFrames.size() != g_harness.sceneResults.size() || g_harness.sceneResults.empty()) {
+        return false;
+    }
+    for (const uint32_t f : g_harness.sceneCaptureFrames) {
+        if (f != kCaptureSceneGameplayFrame) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Warm-cache contract: a run that loaded the cache from disk must not compile anything (the six reference scenes
+// and the room cycle only use shaders already seen); a cold run must have persisted what it compiled.
+bool ShaderCacheContractHolds(const oot::gpu::ShaderDiskCacheStats& s, bool diskCacheExists) {
+    if (!diskCacheExists || s.cachedEntries == 0) {
+        return false;
+    }
+    return s.loadedFromDisk ? (s.syncCompiles == 0) : (s.diskWrites >= 1);
+}
+
+void WriteM2Json(const oot::gpu::ShaderDiskCacheStats& shaderStats, bool diskCacheExists, uint64_t diskCacheBytes,
+                 bool capturesDeterministic) {
     std::error_code ec;
     if (g_harness.benchmarkJsonPath.has_parent_path()) {
         std::filesystem::create_directories(g_harness.benchmarkJsonPath.parent_path(), ec);
@@ -296,120 +355,42 @@ void WriteM2OptimizedJson(const oot::gpu::ShaderDiskCacheStats& shaderStats, boo
     out << "  \"milestone\": \"M2\",\n";
     out << "  \"profile\": \"" << oot::core::GetActiveProfileConfig().name << "\",\n";
     out << "  \"r_update_rate_20hz_invariant\": " << (g_harness.determinism20HzOk ? "true" : "false") << ",\n";
-    out << "  \"simd_avx2_enabled\": " << (OotSimd_IsAvx2Enabled() ? "true" : "false") << ",\n";
-    out << "  \"simd_bit_exact_parity\": " << (g_harness.simdSelfTestOk ? "true" : "false") << ",\n";
-    out << "  \"spatial_hash_collision_parity\": " << (g_harness.collisionParityOk ? "true" : "false") << ",\n";
     out << "  \"frames_per_scene\": " << g_harness.args.benchFramesPerScene << ",\n";
+    out << "  \"captures_deterministic_frame\": " << (capturesDeterministic ? "true" : "false") << ",\n";
     out << "  \"shader_cache\": {\n";
     out << "    \"disk_file_exists\": " << (diskCacheExists ? "true" : "false") << ",\n";
     out << "    \"disk_file_bytes\": " << diskCacheBytes << ",\n";
     out << "    \"cached_entries\": " << shaderStats.cachedEntries << ",\n";
     out << "    \"memory_hits\": " << shaderStats.memoryHits << ",\n";
-    out << "    \"prewarmed_entries\": " << shaderStats.prewarmedEntries << ",\n";
     out << "    \"sync_compiles\": " << shaderStats.syncCompiles << ",\n";
+    out << "    \"disk_writes\": " << shaderStats.diskWrites << ",\n";
     out << "    \"loaded_from_disk\": " << (shaderStats.loadedFromDisk ? "true" : "false") << "\n";
-    out << "  },\n";
-    out << "  \"ring_buffer\": {\n";
-    out << "    \"no_overwrite_draws\": " << totalRingNoOverwrite << ",\n";
-    out << "    \"discard_wraps\": " << totalRingDiscard << "\n";
-    out << "  },\n";
-    out << "  \"rdp_deduplication\": {\n";
-    out << "    \"total_deduped_commands\": " << totalRdpDeduped << "\n";
-    out << "  },\n";
-    out << "  \"room_prefetch\": {\n";
-    out << "    \"prefetched_rooms\": " << prefetchedRooms << ",\n";
-    out << "    \"prefetched_assets\": " << prefetchedAssets << "\n";
     out << "  },\n";
     out << "  \"kaleidoscope_1frame_pause\": {\n";
     out << "    \"open_frames\": " << g_harness.pauseOpenFrames << ",\n";
     out << "    \"capture_valid\": " << (g_harness.pauseCaptureValid ? "true" : "false") << "\n";
     out << "  },\n";
-    out << "  \"scenes\": [\n";
-    for (size_t i = 0; i < g_harness.sceneResults.size(); ++i) {
-        const auto& r = g_harness.sceneResults[i];
-        out << "    {\n";
-        out << "      \"slug\": \"" << r.slug << "\",\n";
-        out << "      \"entrance_index\": " << r.entranceIndex << ",\n";
-        out << "      \"frames\": " << r.frameCount << ",\n";
-        out << "      \"avg_frame_ms\": " << r.avgFrameMs << ",\n";
-        out << "      \"p99_frame_ms\": " << r.p99FrameMs << ",\n";
-        out << "      \"cpu_sim_ms\": " << r.avgCpuSimMs << ",\n";
-        out << "      \"gpu_submit_ms\": " << r.avgGpuSubmitMs << ",\n";
-        out << "      \"draw_calls\": " << r.avgDrawCalls << ",\n";
-        out << "      \"rdp_state_changes\": " << r.avgRdpStateChanges << ",\n";
-        out << "      \"rdp_state_deduped\": " << r.avgRdpStateDeduped << ",\n";
-        out << "      \"gpu_state_binds\": " << r.avgGpuStateBinds << ",\n";
-        out << "      \"ring_no_overwrite_draws\": " << r.avgRingNoOverwriteDraws << ",\n";
-        out << "      \"ring_discard_wraps\": " << r.avgRingDiscardWraps << ",\n";
-        out << "      \"heap_bytes_delta\": " << r.heapBytesDelta << ",\n";
-        out << "      \"capture_valid\": " << (r.captureValid ? "true" : "false") << "\n";
-        out << "    }" << (i + 1 < g_harness.sceneResults.size() ? "," : "") << "\n";
-    }
-    out << "  ],\n";
-    out << "  \"room_cycle_leak_test\": {\n";
-    out << "    \"rooms_tested\": " << HarnessState::kTotalStressRooms << ",\n";
-    out << "    \"warmup_private_bytes\": " << g_harness.stressBaselineBytes << ",\n";
-    out << "    \"end_private_bytes\": " << g_harness.stressEndBytes << ",\n";
-    out << "    \"delta_bytes\": " << g_harness.stressDeltaBytes << ",\n";
-    out << "    \"passed\": " << (g_harness.stressPassed ? "true" : "false") << "\n";
-    out << "  }\n";
+    WriteScenesJson(out);
     out << "}\n";
     out.flush();
 }
 
 void PrintM2SummaryTable(const oot::gpu::ShaderDiskCacheStats& shaderStats, uint64_t diskCacheBytes,
-                         uint64_t totalRdpDeduped, uint64_t totalRingNoOverwrite, uint64_t totalRingDiscard,
-                         uint64_t prefetchedRooms, uint64_t prefetchedAssets) {
-    std::printf("\n=== M2 OPTIMIZED BENCHMARK SUMMARY (%s) ===\n", oot::core::GetActiveProfileConfig().name);
-    std::printf("%-15s | %7s | %7s | %7s | %7s | %6s | %7s | %7s | %s\n", "Scene", "avg_ms", "p99_ms", "cpu_ms",
-                "gpu_ms", "draws", "rdp_chg", "binds", "PNG");
-    std::printf("----------------------------------------------------------------------------------------------------\n");
-    for (const auto& r : g_harness.sceneResults) {
-        std::printf("%-15s | %7.3f | %7.3f | %7.3f | %7.3f | %6.1f | %7.1f | %7.1f | %s\n", r.slug.c_str(),
-                    r.avgFrameMs, r.p99FrameMs, r.avgCpuSimMs, r.avgGpuSubmitMs, r.avgDrawCalls, r.avgRdpStateChanges,
-                    r.avgGpuStateBinds, r.captureValid ? "PASS" : "FAIL");
-    }
-    std::printf("SIMD (AVX2=%s) Bit-Exact Parity: %s | Spatial Hash Collision Parity: %s\n",
-                OotSimd_IsAvx2Enabled() ? "YES" : "NO", g_harness.simdSelfTestOk ? "PASS" : "FAIL",
-                g_harness.collisionParityOk ? "PASS" : "FAIL");
-    std::printf("Shader Disk Cache: bytes=%llu, entries=%zu, hits=%llu, prewarm=%llu, sync=%llu, from_disk=%s\n",
+                         bool capturesDeterministic, bool shaderContractOk) {
+    std::printf("\n=== M2 BENCHMARK SUMMARY (%s) ===\n", oot::core::GetActiveProfileConfig().name);
+    PrintScenesTable();
+    std::printf("Shader Disk Cache: bytes=%llu, entries=%zu, hits=%llu, sync=%llu, disk_writes=%llu, from_disk=%s -> %s\n",
                 static_cast<unsigned long long>(diskCacheBytes), shaderStats.cachedEntries,
                 static_cast<unsigned long long>(shaderStats.memoryHits),
-                static_cast<unsigned long long>(shaderStats.prewarmedEntries),
-                static_cast<unsigned long long>(shaderStats.syncCompiles), shaderStats.loadedFromDisk ? "YES" : "NO");
-    std::printf("Ring Buffer: no_overwrite=%llu, discard_wraps=%llu | RDP Deduped: %llu\n",
-                static_cast<unsigned long long>(totalRingNoOverwrite),
-                static_cast<unsigned long long>(totalRingDiscard),
-                static_cast<unsigned long long>(totalRdpDeduped));
-    std::printf("Room Prefetch: rooms=%llu, assets=%llu | KaleidoScope 1-Frame Pause: frames=%u PNG=%s\n",
-                static_cast<unsigned long long>(prefetchedRooms),
-                static_cast<unsigned long long>(prefetchedAssets), g_harness.pauseOpenFrames,
+                static_cast<unsigned long long>(shaderStats.syncCompiles),
+                static_cast<unsigned long long>(shaderStats.diskWrites), shaderStats.loadedFromDisk ? "YES" : "NO",
+                shaderContractOk ? "PASS" : "FAIL");
+    std::printf("KaleidoScope 1-Frame Pause: frames=%u PNG=%s\n", g_harness.pauseOpenFrames,
                 g_harness.pauseCaptureValid ? "PASS" : "FAIL");
-    std::printf("20-Room Leak Test: warmup=%llu B, end=%llu B, delta=%lld B -> %s\n",
-                static_cast<unsigned long long>(g_harness.stressBaselineBytes),
-                static_cast<unsigned long long>(g_harness.stressEndBytes),
-                static_cast<long long>(g_harness.stressDeltaBytes), g_harness.stressPassed ? "PASS" : "FAIL");
-    std::printf("20 Hz Simulation Invariant (R_UPDATE_RATE == 3): %s\n\n",
-                g_harness.determinism20HzOk ? "PASS" : "FAIL");
-    std::fflush(stdout);
-}
-
-void PrintM1SummaryTable() {
-    std::printf("\n=== M1 BASELINE BENCHMARK SUMMARY (%s) ===\n", oot::core::GetActiveProfileConfig().name);
-    std::printf("%-15s | %8s | %8s | %8s | %8s | %6s | %7s | %10s | %s\n", "Scene", "avg_ms", "p99_ms", "cpu_ms",
-                "gpu_ms", "draws", "rdp_chg", "heap_delta", "PNG");
-    std::printf("-----------------------------------------------------------------------------------------------------\n");
-    for (const auto& r : g_harness.sceneResults) {
-        std::printf("%-15s | %8.3f | %8.3f | %8.3f | %8.3f | %6.1f | %7.1f | %10lld | %s\n", r.slug.c_str(),
-                    r.avgFrameMs, r.p99FrameMs, r.avgCpuSimMs, r.avgGpuSubmitMs, r.avgDrawCalls, r.avgRdpStateChanges,
-                    static_cast<long long>(r.heapBytesDelta), r.captureValid ? "PASS" : "FAIL");
-    }
-    std::printf("20-Room Leak Test: warmup=%llu B, end=%llu B, delta=%lld B -> %s\n",
-                static_cast<unsigned long long>(g_harness.stressBaselineBytes),
-                static_cast<unsigned long long>(g_harness.stressEndBytes),
-                static_cast<long long>(g_harness.stressDeltaBytes), g_harness.stressPassed ? "PASS" : "FAIL");
-    std::printf("20 Hz Simulation Invariant (R_UPDATE_RATE == 3): %s\n\n",
-                g_harness.determinism20HzOk ? "PASS" : "FAIL");
+    std::printf("Deterministic captures (scene gameplay frame %u): %s\n", kCaptureSceneGameplayFrame,
+                capturesDeterministic ? "PASS" : "FAIL");
+    PrintLeakAndDeterminism();
+    std::printf("Perf non-regression vs M1 is gated out-of-process: scripts/bench_ab.ps1 (interleaved medians).\n\n");
     std::fflush(stdout);
 }
 
@@ -436,7 +417,7 @@ void TriggerSceneTransition(PlayState* play, int32_t entranceIndex, uint8_t link
         gSaveContext.equips.equipment = (gSaveContext.equips.equipment & ~0x000F) | EQUIP_VALUE_SWORD_KOKIRI;
         gSaveContext.equips.buttonItems[0] = ITEM_SWORD_KOKIRI;
     }
-    Rand_Seed(0x00700764);
+    Rand_Seed(kHarnessRngSeed);
 
     play->nextEntranceIndex = entranceIndex;
     play->transitionTrigger = TRANS_TRIGGER_START;
@@ -552,16 +533,6 @@ void OotModTest_OnEngineInitialized(void) {
             g_harness.exitCode = 0;
         }
         RequestCloseWindow();
-    } else if (g_harness.args.suite == oot::cli::ModTestSuite::M2) {
-        g_harness.simdSelfTestOk = (OotSimd_RunSelfTest() == 1);
-        std::printf("[MOD-TEST][M2] SIMD self-test (AVX2=%s): %s\n", OotSimd_IsAvx2Enabled() ? "YES" : "NO",
-                    g_harness.simdSelfTestOk ? "PASS" : "FAIL");
-        if (!g_harness.simdSelfTestOk) {
-            g_harness.phase = HarnessPhase::Failed;
-            g_harness.exitCode = 1;
-            RequestCloseWindow();
-            return;
-        }
     }
 }
 
@@ -575,15 +546,22 @@ void OotModTest_SetupDirectBootState(void* playGameStatePtr) {
     g_harness.phaseFrame = 0;
     g_harness.pendingSceneTransition = false;
     g_harness.capturedCurrentScene = false;
-    g_harness.sceneCollisionChecked = false;
-    g_harness.collisionParityOk = true;
     g_harness.sceneResults.clear();
+    g_harness.sceneCaptureFrames.clear();
     g_harness.sceneSamples.clear();
     g_harness.sceneSamples.reserve(g_harness.args.benchFramesPerScene);
 
     ApplyDeterministicSaveState(kReferenceScenes[0]);
     gs->running = false;
     SET_NEXT_GAMESTATE(gs, Play_Init, PlayState);
+}
+
+void OotModTest_OnPlayInit(void* playStatePtr) {
+    if (g_harness.phase == HarnessPhase::Inactive || playStatePtr == nullptr) {
+        return;
+    }
+    Rand_Seed(kHarnessRngSeed);
+    g_harness.sceneInitGameplayFrame = static_cast<uint32_t>(static_cast<PlayState*>(playStatePtr)->gameplayFrames);
 }
 
 void OotModTest_OnPlayUpdate(void* playStatePtr) {
@@ -617,16 +595,6 @@ void OotModTest_OnFrameComplete(void* playStatePtr, double totalFrameMs, double 
 
     if (g_harness.phase == HarnessPhase::SceneWarmup) {
         ++g_harness.phaseFrame;
-        if (g_harness.args.suite == oot::cli::ModTestSuite::M2 && !g_harness.sceneCollisionChecked &&
-            (g_harness.sceneIndex == 0 || g_harness.sceneIndex == 2) &&
-            (play->colChkCtx.colOCCount > 0 || g_harness.phaseFrame >= g_harness.warmupFrames)) {
-            const bool parityPass = (OotCollision_VerifyBitExactSyntheticAndLive(play) == 1);
-            g_harness.collisionParityOk &= parityPass;
-            g_harness.sceneCollisionChecked = true;
-            std::printf("[MOD-TEST][M2] SpatialHash parity on %s (OC=%d, AT=%d, AC=%d): %s\n",
-                        kReferenceScenes[g_harness.sceneIndex].slug, play->colChkCtx.colOCCount,
-                        play->colChkCtx.colATCount, play->colChkCtx.colACCount, parityPass ? "PASS" : "FAIL");
-        }
         if (g_harness.phaseFrame >= g_harness.warmupFrames) {
             g_harness.phase = HarnessPhase::SceneMeasure;
             g_harness.phaseFrame = 0;
@@ -634,10 +602,8 @@ void OotModTest_OnFrameComplete(void* playStatePtr, double totalFrameMs, double 
             g_harness.currentSceneCaptureValid = false;
             g_harness.sceneSamples.clear();
             g_harness.sceneSamples.reserve(g_harness.args.benchFramesPerScene);
+            g_harness.captureArmed = false;
             g_harness.sceneStartHeapBytes = oot::testing::PerfMetricsCollector::QueryProcessPrivateBytes();
-            if (std::min<uint32_t>(150, g_harness.args.benchFramesPerScene) <= 1) {
-                ArmActiveFramebufferCapture();
-            }
         }
         return;
     }
@@ -647,11 +613,15 @@ void OotModTest_OnFrameComplete(void* playStatePtr, double totalFrameMs, double 
         g_harness.sceneSamples.push_back(oot::testing::PerfMetricsCollector::Instance().LastFrame());
         ++g_harness.phaseFrame;
 
-        const uint32_t captureFrame = std::min<uint32_t>(150, g_harness.args.benchFramesPerScene);
-        if (!g_harness.capturedCurrentScene && captureFrame > 1 && g_harness.phaseFrame == captureFrame - 1) {
-            ArmActiveFramebufferCapture();
-        }
-        if (!g_harness.capturedCurrentScene && g_harness.phaseFrame >= captureFrame) {
+        // Capture the frame whose simulation step is exactly kCaptureSceneGameplayFrame after Play_Init (RNG reseeded
+        // there), so captures are pixel-reproducible run to run. Runs shorter than that capture their last frame.
+        const uint32_t sceneFrame = static_cast<uint32_t>(play->gameplayFrames) - g_harness.sceneInitGameplayFrame;
+        if (!g_harness.capturedCurrentScene && !g_harness.captureArmed &&
+            (sceneFrame + 1 >= kCaptureSceneGameplayFrame ||
+             g_harness.phaseFrame + 1 >= g_harness.args.benchFramesPerScene)) {
+            g_harness.captureArmed = ArmActiveFramebufferCapture();
+        } else if (!g_harness.capturedCurrentScene && g_harness.captureArmed) {
+            g_harness.captureSceneGameplayFrame = sceneFrame;
             const auto& spec = kReferenceScenes[g_harness.sceneIndex];
             const std::filesystem::path capFile = g_harness.captureDir / (std::string(spec.slug) + ".png");
             g_harness.currentSceneCapturePath = capFile.string();
@@ -659,8 +629,9 @@ void OotModTest_OnFrameComplete(void* playStatePtr, double totalFrameMs, double 
             g_harness.currentSceneCaptureValid =
                 CaptureActiveFramebufferToPng(g_harness.currentSceneCapturePath, meanLuma, stdLuma);
             g_harness.capturedCurrentScene = true;
-            std::printf("[MOD-TEST][%s] Captured %s (mean=%.2f, std=%.2f, valid=%s)\n",
-                        oot::cli::ModTestSuiteToString(g_harness.args.suite), spec.slug, meanLuma, stdLuma,
+            std::printf("[MOD-TEST][%s] Captured %s at scene gameplay frame %u (mean=%.2f, std=%.2f, valid=%s)\n",
+                        oot::cli::ModTestSuiteToString(g_harness.args.suite), spec.slug,
+                        g_harness.captureSceneGameplayFrame, meanLuma, stdLuma,
                         g_harness.currentSceneCaptureValid ? "YES" : "NO");
         }
 
@@ -671,6 +642,8 @@ void OotModTest_OnFrameComplete(void* playStatePtr, double totalFrameMs, double 
             g_harness.sceneResults.push_back(oot::testing::PerfMetricsCollector::Summarize(
                 spec.slug, spec.entranceIndex, g_harness.sceneSamples, delta, g_harness.currentSceneCapturePath,
                 g_harness.currentSceneCaptureValid));
+            g_harness.sceneCaptureFrames.push_back(g_harness.capturedCurrentScene ? g_harness.captureSceneGameplayFrame
+                                                                                  : 0u);
 
             ++g_harness.sceneIndex;
             if (g_harness.sceneIndex < std::size(kReferenceScenes)) {
@@ -679,7 +652,6 @@ void OotModTest_OnFrameComplete(void* playStatePtr, double totalFrameMs, double 
                                        nextSpec.tunicValue);
                 g_harness.phase = HarnessPhase::SceneWarmup;
                 g_harness.phaseFrame = 0;
-                g_harness.sceneCollisionChecked = false;
                 g_harness.pendingSceneTransition = true;
             } else if (g_harness.args.suite == oot::cli::ModTestSuite::M2) {
                 g_harness.phase = HarnessPhase::PauseVerify;
@@ -791,24 +763,15 @@ void OotModTest_OnFrameComplete(void* playStatePtr, double totalFrameMs, double 
                 const bool diskCacheExists = std::filesystem::exists(cachePath, ec);
                 const uint64_t diskCacheBytes = diskCacheExists ? std::filesystem::file_size(cachePath, ec) : 0;
 
-                const auto& perf = oot::testing::PerfMetricsCollector::Instance();
-                const uint64_t totalRdpDeduped = perf.TotalRdpStateDeduped();
-                const uint64_t totalRingNoOverwrite = perf.TotalRingNoOverwriteDraws();
-                const uint64_t totalRingDiscard = perf.TotalRingDiscardWraps();
-                const uint64_t prefetchedRooms = OotStream_GetPrefetchedRoomCount();
-                const uint64_t prefetchedAssets = OotStream_GetPrefetchedAssetCount();
+                const bool capturesDeterministic = AllCapturesAtDeterministicFrame();
+                const bool shaderContractOk = ShaderCacheContractHolds(shaderStats, diskCacheExists);
 
-                WriteM2OptimizedJson(shaderStats, diskCacheExists, diskCacheBytes, totalRdpDeduped,
-                                     totalRingNoOverwrite, totalRingDiscard, prefetchedRooms, prefetchedAssets);
-                PrintM2SummaryTable(shaderStats, diskCacheBytes, totalRdpDeduped, totalRingNoOverwrite,
-                                    totalRingDiscard, prefetchedRooms, prefetchedAssets);
+                WriteM2Json(shaderStats, diskCacheExists, diskCacheBytes, capturesDeterministic);
+                PrintM2SummaryTable(shaderStats, diskCacheBytes, capturesDeterministic, shaderContractOk);
 
-                const bool m2Pass = allCapturesValid && g_harness.stressPassed && g_harness.determinism20HzOk &&
-                                    g_harness.simdSelfTestOk && g_harness.collisionParityOk &&
-                                    (g_harness.pauseOpenFrames == 1) && g_harness.pauseCaptureValid &&
-                                    diskCacheExists && (diskCacheBytes > 64) && (totalRdpDeduped > 0) &&
-                                    (totalRingNoOverwrite > totalRingDiscard) &&
-                                    (prefetchedRooms > 0 || prefetchedAssets > 0);
+                const bool m2Pass = allCapturesValid && capturesDeterministic && g_harness.stressPassed &&
+                                    g_harness.determinism20HzOk && shaderContractOk &&
+                                    (g_harness.pauseOpenFrames == 1) && g_harness.pauseCaptureValid;
                 if (m2Pass) {
                     g_harness.phase = HarnessPhase::Done;
                     g_harness.exitCode = 0;
@@ -820,7 +783,8 @@ void OotModTest_OnFrameComplete(void* playStatePtr, double totalFrameMs, double 
                 WriteM1BaselineJson();
                 PrintM1SummaryTable();
 
-                if (allCapturesValid && g_harness.stressPassed && g_harness.determinism20HzOk) {
+                if (allCapturesValid && AllCapturesAtDeterministicFrame() && g_harness.stressPassed &&
+                    g_harness.determinism20HzOk) {
                     g_harness.phase = HarnessPhase::Done;
                     g_harness.exitCode = 0;
                 } else {

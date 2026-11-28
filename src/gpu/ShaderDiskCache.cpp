@@ -7,6 +7,7 @@
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <system_error>
@@ -18,7 +19,14 @@ namespace oot::gpu {
 namespace {
 
 constexpr char kCacheMagic[8] = { 'O', 'O', 'T', 'S', 'H', 'D', 'R', '1' };
-constexpr uint32_t kCacheFormatVersion = 1;
+// v2: key gained the HLSL source hash; v1 files are rejected and rebuilt.
+constexpr uint32_t kCacheFormatVersion = 2;
+
+int64_t NowMs() noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 bool CompileEntryPoint(pD3DCompile compileFn, const std::string& hlsl, const char* entry, const char* target,
                        uint32_t compileFlags, std::vector<uint8_t>& outBytes, std::string& outError) {
@@ -40,6 +48,15 @@ bool CompileEntryPoint(pD3DCompile compileFn, const std::string& hlsl, const cha
 }
 
 } // namespace
+
+uint64_t HashShaderSource(const std::string& source) noexcept {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (const char c : source) {
+        h ^= static_cast<uint8_t>(c);
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
 
 ShaderDiskCache& ShaderDiskCache::Instance() {
     // Heap-allocated singleton avoids CRT atexit reverse-destruction races against Ship::Context::~Context()
@@ -63,7 +80,7 @@ void ShaderDiskCache::Initialize(void* d3dCompileFn, uint32_t compileFlags) {
         if (baseDir.filename() == "runtime_assets" && baseDir.has_parent_path()) {
             baseDir = baseDir.parent_path();
         }
-        mCachePath = baseDir / "shader_cache" / "d3d11_cc_v1.bin";
+        mCachePath = baseDir / "shader_cache" / "d3d11_cc_v2.bin";
     }
 
     if (!mInitialized) {
@@ -72,31 +89,7 @@ void ShaderDiskCache::Initialize(void* d3dCompileFn, uint32_t compileFlags) {
     }
 }
 
-void ShaderDiskCache::StartAsyncPrewarm(std::vector<PrewarmShaderJob> jobs) {
-    std::lock_guard<std::mutex> lock(mMutex);
-    if (!mInitialized || mCompileFn == nullptr) {
-        return;
-    }
-    if (mPrewarmThread.joinable()) {
-        return;
-    }
-    if (jobs.empty()) {
-        mPrewarmFinished = true;
-        return;
-    }
-    mStopRequested = false;
-    mPrewarmFinished = false;
-    mPrewarmThread = std::thread(&ShaderDiskCache::PrewarmWorker, this, std::move(jobs));
-}
-
 void ShaderDiskCache::Shutdown() {
-    {
-        std::lock_guard<std::mutex> lock(mMutex);
-        mStopRequested = true;
-    }
-    if (mPrewarmThread.joinable()) {
-        mPrewarmThread.join();
-    }
     FlushToDisk();
 }
 
@@ -112,15 +105,20 @@ bool ShaderDiskCache::FlushToDisk() {
     return SaveToDiskLocked();
 }
 
-bool ShaderDiskCache::Contains(uint64_t shaderId0, uint64_t shaderId1, uint32_t optionsMask) const {
-    std::lock_guard<std::mutex> lock(mMutex);
-    return mEntries.find(ShaderCacheKey{ shaderId0, shaderId1, optionsMask }) != mEntries.end();
+void ShaderDiskCache::FlushToDiskIfIdle() {
+    if (!mNeedsDiskFlush.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (NowMs() - mLastInsertMs.load(std::memory_order_relaxed) < kFlushDebounceMs) {
+        return;
+    }
+    FlushToDisk();
 }
 
 bool ShaderDiskCache::GetOrCompile(uint64_t shaderId0, uint64_t shaderId1, uint32_t optionsMask,
                                    const std::string& hlslSource, CompiledShaderPair& outPair, bool& outWasCacheHit,
                                    std::string& outError) {
-    const ShaderCacheKey key{ shaderId0, shaderId1, optionsMask };
+    const ShaderCacheKey key{ shaderId0, shaderId1, HashShaderSource(hlslSource), optionsMask };
     pD3DCompile compileFn = nullptr;
     uint32_t compileFlags = 0;
 
@@ -157,6 +155,7 @@ bool ShaderDiskCache::GetOrCompile(uint64_t shaderId0, uint64_t shaderId1, uint3
         if (inserted) {
             mDirty = true;
             mNeedsDiskFlush.store(true, std::memory_order_relaxed);
+            mLastInsertMs.store(NowMs(), std::memory_order_relaxed);
             ++mSyncCompiles;
         }
         outPair = it->second;
@@ -169,10 +168,9 @@ ShaderDiskCacheStats ShaderDiskCache::GetStats() const {
     ShaderDiskCacheStats s{};
     s.cachedEntries = mEntries.size();
     s.memoryHits = mMemoryHits;
-    s.prewarmedEntries = mPrewarmedEntries;
     s.syncCompiles = mSyncCompiles;
+    s.diskWrites = mDiskWrites;
     s.loadedFromDisk = mLoadedFromDisk;
-    s.prewarmFinished = mPrewarmFinished;
     return s;
 }
 
@@ -206,6 +204,7 @@ bool ShaderDiskCache::LoadFromDiskLocked() {
         uint32_t psSize = 0;
         in.read(reinterpret_cast<char*>(&key.shaderId0), sizeof(key.shaderId0));
         in.read(reinterpret_cast<char*>(&key.shaderId1), sizeof(key.shaderId1));
+        in.read(reinterpret_cast<char*>(&key.sourceHash), sizeof(key.sourceHash));
         in.read(reinterpret_cast<char*>(&key.optionsMask), sizeof(key.optionsMask));
         in.read(reinterpret_cast<char*>(&vsSize), sizeof(vsSize));
         in.read(reinterpret_cast<char*>(&psSize), sizeof(psSize));
@@ -248,6 +247,7 @@ bool ShaderDiskCache::SaveToDiskLocked() {
         const uint32_t psSize = static_cast<uint32_t>(pair.psBytecode.size());
         out.write(reinterpret_cast<const char*>(&key.shaderId0), sizeof(key.shaderId0));
         out.write(reinterpret_cast<const char*>(&key.shaderId1), sizeof(key.shaderId1));
+        out.write(reinterpret_cast<const char*>(&key.sourceHash), sizeof(key.sourceHash));
         out.write(reinterpret_cast<const char*>(&key.optionsMask), sizeof(key.optionsMask));
         out.write(reinterpret_cast<const char*>(&vsSize), sizeof(vsSize));
         out.write(reinterpret_cast<const char*>(&psSize), sizeof(psSize));
@@ -273,49 +273,8 @@ bool ShaderDiskCache::SaveToDiskLocked() {
     }
     mDirty = false;
     mNeedsDiskFlush.store(false, std::memory_order_relaxed);
+    ++mDiskWrites;
     return true;
-}
-
-void ShaderDiskCache::PrewarmWorker(std::vector<PrewarmShaderJob> jobs) {
-    pD3DCompile compileFn = nullptr;
-    uint32_t compileFlags = 0;
-    {
-        std::lock_guard<std::mutex> lock(mMutex);
-        compileFn = reinterpret_cast<pD3DCompile>(mCompileFn);
-        compileFlags = mCompileFlags;
-    }
-
-    for (const auto& job : jobs) {
-        {
-            std::lock_guard<std::mutex> lock(mMutex);
-            if (mStopRequested) {
-                break;
-            }
-            if (mEntries.find(ShaderCacheKey{ job.shaderId0, job.shaderId1, job.optionsMask }) != mEntries.end()) {
-                continue;
-            }
-        }
-
-        CompiledShaderPair pair{};
-        std::string err;
-        if (compileFn != nullptr &&
-            CompileEntryPoint(compileFn, job.hlslSource, "VSMain", "vs_4_0", compileFlags, pair.vsBytecode, err) &&
-            CompileEntryPoint(compileFn, job.hlslSource, "PSMain", "ps_4_0", compileFlags, pair.psBytecode, err)) {
-            std::lock_guard<std::mutex> lock(mMutex);
-            if (mEntries.emplace(ShaderCacheKey{ job.shaderId0, job.shaderId1, job.optionsMask }, std::move(pair))
-                    .second) {
-                ++mPrewarmedEntries;
-                mDirty = true;
-                mNeedsDiskFlush.store(true, std::memory_order_relaxed);
-            }
-        }
-    }
-
-    std::lock_guard<std::mutex> lock(mMutex);
-    mPrewarmFinished = true;
-    if (mDirty && !mCachePath.empty()) {
-        SaveToDiskLocked();
-    }
 }
 
 } // namespace oot::gpu

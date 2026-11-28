@@ -404,7 +404,7 @@ index bc2a3d14..ff266538 100644
              fprintf(stderr, "failed to extract %s\n", rom.c_str());
              return 1;
 diff --git a/soh/soh/OTRGlobals.cpp b/soh/soh/OTRGlobals.cpp
-index 67bd1777..693139a3 100644
+index 67bd1777..330cc1f7 100644
 --- a/soh/soh/OTRGlobals.cpp
 +++ b/soh/soh/OTRGlobals.cpp
 @@ -43,6 +43,7 @@
@@ -434,38 +434,6 @@ index 67bd1777..693139a3 100644
  }
  
  extern "C" void SaveManager_ThreadPoolWait() {
-@@ -1630,6 +1634,10 @@ extern "C" void SaveManager_ThreadPoolWait() {
- }
- 
- extern "C" void DeinitOTR() {
-+    if (OTRGlobals::Instance != nullptr && OTRGlobals::Instance->context != nullptr &&
-+        OTRGlobals::Instance->context->GetResourceManager() != nullptr) {
-+        OTRGlobals::Instance->context->GetResourceManager()->ShutdownThreadPool();
-+    }
-     SaveManager_ThreadPoolWait();
-     WaitForRandoGeneration();
-     OTRAudio_Exit();
-diff --git a/soh/soh/z_scene_otr.cpp b/soh/soh/z_scene_otr.cpp
-index 72e2f063..31dbde2d 100644
---- a/soh/soh/z_scene_otr.cpp
-+++ b/soh/soh/z_scene_otr.cpp
-@@ -28,6 +28,7 @@
- #include "soh/resource/type/scenecommand/SetSoundSettings.h"
- #include "soh/resource/type/scenecommand/SetEchoSettings.h"
- #include "soh/resource/type/scenecommand/SetAlternateHeaders.h"
-+#include "streaming/RoomPrefetch.h"
- 
- extern "C" {
- #include "functions.h"
-@@ -481,6 +482,8 @@ extern "C" s32 OTRfunc_800973FC(PlayState* play, RoomContext* roomCtx) {
-             Player_SetBootData(play, GET_PLAYER(play));
-             Actor_SpawnTransitionActors(play, &play->actorCtx);
- 
-+            OotStream_PrefetchAdjacentRooms(play, roomCtx->curRoom.num);
-+
-             GameInteractor_ExecuteAfterSceneCommands(play->sceneNum);
- 
-             return 1;
 diff --git a/soh/src/code/graph.c b/soh/src/code/graph.c
 index 4190955a..20bd8b28 100644
 --- a/soh/src/code/graph.c
@@ -628,150 +596,6 @@ index 1e709dc1..acda52c5 100644
      osSyncPrintf("ゼルダ共通データ初期化\n"); // "Zelda common data initalization"
      SaveContext_Init();
      gameState->running = false;
-diff --git a/soh/src/code/z_collision_check.c b/soh/src/code/z_collision_check.c
-index be81fcca..b6b0b465 100644
---- a/soh/src/code/z_collision_check.c
-+++ b/soh/src/code/z_collision_check.c
-@@ -2,6 +2,7 @@
- #include "vt.h"
- #include "overlays/effects/ovl_Effect_Ss_HitMark/z_eff_ss_hitmark.h"
- #include "soh/Enhancements/game-interactor/GameInteractor.h"
-+#include "sim/SpatialHashCollision.h"
- #include <assert.h>
- #include <libultraship/bridge/consolevariablebridge.h>
- 
-@@ -2639,7 +2640,7 @@ void CollisionCheck_AC(PlayState* play, CollisionCheckContext* colChkCtx, Collid
-  * successful collision. To collide, an AT collider must share a type (AC_TYPE_PLAYER, AC_TYPE_ENEMY, or AC_TYPE_OTHER)
-  * with the AC collider and the toucher and bumper elements that overlapped must share a dmgFlag.
-  */
--void CollisionCheck_AT(PlayState* play, CollisionCheckContext* colChkCtx) {
-+void CollisionCheck_AT_Vanilla(PlayState* play, CollisionCheckContext* colChkCtx) {
-     Collider** col;
- 
-     if (colChkCtx->colATCount == 0 || colChkCtx->colACCount == 0) {
-@@ -2658,6 +2659,60 @@ void CollisionCheck_AT(PlayState* play, CollisionCheckContext* colChkCtx) {
-     CollisionCheck_SetHitEffects(play, colChkCtx);
- }
- 
-+void CollisionCheck_AT(PlayState* play, CollisionCheckContext* colChkCtx) {
-+    s32 acCount = colChkCtx->colACCount;
-+    s32 atCount = colChkCtx->colATCount;
-+
-+    if (atCount == 0 || acCount == 0) {
-+        return;
-+    }
-+    if (acCount > OOT_SPATIAL_MAX_ENTRIES) {
-+        CollisionCheck_AT_Vanilla(play, colChkCtx);
-+        return;
-+    }
-+
-+    OotSpatialGrid acGrid;
-+    OotCollision_ResetGrid(&acGrid);
-+    for (s32 i = 0; i < acCount; i++) {
-+        Collider* colAC = colChkCtx->colAC[i];
-+        if (colAC != NULL && (colAC->acFlags & AC_ON) &&
-+            (colAC->actor == NULL || colAC->actor->update != NULL)) {
-+            OotCollision_InsertCollider(&acGrid, i, colAC);
-+        }
-+    }
-+
-+    for (s32 i = 0; i < atCount; i++) {
-+        Collider* colAT = colChkCtx->colAT[i];
-+        if (colAT == NULL || !(colAT->atFlags & AT_ON)) {
-+            continue;
-+        }
-+        if (colAT->actor != NULL && colAT->actor->update == NULL) {
-+            continue;
-+        }
-+
-+        OotColliderBounds atBounds;
-+        if (!OotCollision_ComputeColliderBounds(colAT, &atBounds)) {
-+            continue;
-+        }
-+
-+        uint64_t candidates = OotCollision_QueryBounds(&acGrid, &atBounds);
-+        int32_t acIdx;
-+        while ((acIdx = OotCollision_NextSetBit(&candidates)) >= 0) {
-+            Collider* colAC = colChkCtx->colAC[acIdx];
-+            if ((colAC->acFlags & colAT->atFlags & AC_TYPE_ALL) && (colAT != colAC)) {
-+                if (!(colAT->atFlags & AT_SELF) && colAT->actor != NULL && colAC->actor == colAT->actor) {
-+                    continue;
-+                }
-+                if (!OotCollision_BoundsOverlap(&atBounds, &acGrid.bounds[acIdx])) {
-+                    continue;
-+                }
-+                sACVsFuncs[colAT->shape][colAC->shape](play, colChkCtx, colAT, colAC);
-+            }
-+        }
-+    }
-+    CollisionCheck_SetHitEffects(play, colChkCtx);
-+}
-+
- /**
-  * Get mass type. Immobile colliders cannot be pushed, while heavy colliders can only be pushed by heavy and immobile
-  * colliders.
-@@ -2900,7 +2955,7 @@ static ColChkVsFunc sOCVsFuncs[4][4] = {
-  * can collide, and each collider must have the OC flag corresponding to the other's OC type. Additionally, OC2_UNK1
-  * cannot collide with OC2_UNK2, nor can two colliders that share an actor.
-  */
--void CollisionCheck_OC(PlayState* play, CollisionCheckContext* colChkCtx) {
-+void CollisionCheck_OC_Vanilla(PlayState* play, CollisionCheckContext* colChkCtx) {
-     Collider** left;
-     Collider** right;
-     ColChkVsFunc vsFunc;
-@@ -2925,6 +2980,52 @@ void CollisionCheck_OC(PlayState* play, CollisionCheckContext* colChkCtx) {
-     }
- }
- 
-+void CollisionCheck_OC(PlayState* play, CollisionCheckContext* colChkCtx) {
-+    s32 ocCount = colChkCtx->colOCCount;
-+    if (ocCount <= 1) {
-+        return;
-+    }
-+    if (ocCount > OOT_SPATIAL_MAX_ENTRIES) {
-+        CollisionCheck_OC_Vanilla(play, colChkCtx);
-+        return;
-+    }
-+
-+    OotSpatialGrid ocGrid;
-+    OotCollision_ResetGrid(&ocGrid);
-+    for (s32 i = 0; i < ocCount; i++) {
-+        Collider* col = colChkCtx->colOC[i];
-+        if (col != NULL && CollisionCheck_SkipOC(col) != 1) {
-+            OotCollision_InsertCollider(&ocGrid, i, col);
-+        }
-+    }
-+
-+    for (s32 i = 0; i < ocCount; i++) {
-+        Collider* left = colChkCtx->colOC[i];
-+        if (left == NULL || CollisionCheck_SkipOC(left) == 1) {
-+            continue;
-+        }
-+        uint64_t candidates = OotCollision_QueryAfterIndex(&ocGrid, i);
-+        int32_t j;
-+        while ((j = OotCollision_NextSetBit(&candidates)) >= 0) {
-+            Collider* right = colChkCtx->colOC[j];
-+            if (right == NULL || CollisionCheck_SkipOC(right) == 1 ||
-+                CollisionCheck_Incompatible(left, right) == 1) {
-+                continue;
-+            }
-+            if (!OotCollision_BoundsOverlap(&ocGrid.bounds[i], &ocGrid.bounds[j])) {
-+                continue;
-+            }
-+            ColChkVsFunc vsFunc = sOCVsFuncs[left->shape][right->shape];
-+            if (vsFunc == NULL) {
-+                // "Not compatible"
-+                osSyncPrintf("CollisionCheck_OC():未対応 %d, %d\n", left->shape, right->shape);
-+                continue;
-+            }
-+            vsFunc(play, colChkCtx, left, right);
-+        }
-+    }
-+}
-+
- /**
-  * Initializes CollisionCheckInfo to default values
-  */
 diff --git a/soh/src/code/z_kaleido_scope_call.c b/soh/src/code/z_kaleido_scope_call.c
 index b685fa0a..63e8f297 100644
 --- a/soh/src/code/z_kaleido_scope_call.c
@@ -852,7 +676,7 @@ index b685fa0a..63e8f297 100644
                  sKaleidoScopeDrawFunc(play);
              }
 diff --git a/soh/src/code/z_play.c b/soh/src/code/z_play.c
-index 729edd0e..3f8a0f73 100644
+index 729edd0e..ec60dfdd 100644
 --- a/soh/src/code/z_play.c
 +++ b/soh/src/code/z_play.c
 @@ -13,6 +13,7 @@
@@ -863,7 +687,16 @@ index 729edd0e..3f8a0f73 100644
  
  #include <time.h>
  #include <assert.h>
-@@ -1286,7 +1287,34 @@ skip:
+@@ -637,6 +638,8 @@ void Play_Init(GameState* thisx) {
+     gSaveContext.ship.stats.roomNum = gPlayState->roomCtx.curRoom.num;
+     // #endregion
+ 
++    OotModTest_OnPlayInit(play);
++
+ #if 0
+     if (R_USE_DEBUG_CUTSCENE) {
+         static u64 sDebugCutsceneScriptBuf[0xA00];
+@@ -1286,7 +1289,34 @@ skip:
  
  void Play_DrawOverlayElements(PlayState* play) {
      if ((play->pauseCtx.state != 0) || (play->pauseCtx.debugState != 0)) {
@@ -898,7 +731,7 @@ index 729edd0e..3f8a0f73 100644
      }
  
      if (gSaveContext.gameMode == GAMEMODE_NORMAL) {
-@@ -1305,25 +1333,6 @@ void Play_Draw(PlayState* play) {
+@@ -1305,25 +1335,6 @@ void Play_Draw(PlayState* play) {
      Lights* sp228;
      Vec3f sp21C;
  
@@ -924,7 +757,7 @@ index 729edd0e..3f8a0f73 100644
      OPEN_DISPS(gfxCtx);
  
      gSegments[4] = VIRTUAL_TO_PHYSICAL(play->objectCtx.status[play->objectCtx.mainKeepIndex].segment);
-@@ -1428,29 +1437,11 @@ void Play_Draw(PlayState* play) {
+@@ -1428,29 +1439,11 @@ void Play_Draw(PlayState* play) {
  
          PreRender_SetValues(&play->pauseBgPreRender, SCREEN_WIDTH, SCREEN_HEIGHT, gfxCtx->curFrameBuffer, gZBuffer);
  
@@ -956,7 +789,7 @@ index 729edd0e..3f8a0f73 100644
  
          if ((HREG(80) != 10) || (HREG(83) != 0)) {
              if (play->skyboxId && (play->skyboxId != SKYBOX_UNSET_1D) && !play->envCtx.skyboxDisabled) {
-@@ -1560,36 +1551,14 @@ void Play_Draw(PlayState* play) {
+@@ -1560,36 +1553,14 @@ void Play_Draw(PlayState* play) {
              DebugDisplay_DrawObjects(play);
          }
  
@@ -995,7 +828,7 @@ index 729edd0e..3f8a0f73 100644
              OVERLAY_DISP = gfxP;
              play->unk_121C7 = 2;
              SREG(33) |= 1;
-@@ -1679,6 +1648,7 @@ void Play_Main(GameState* thisx) {
+@@ -1679,6 +1650,7 @@ void Play_Main(GameState* thisx) {
  
      if ((HREG(80) != 10) || (HREG(81) != 0)) {
          Play_Update(play);
@@ -1003,186 +836,6 @@ index 729edd0e..3f8a0f73 100644
      }
  
      PLAY_LOG(4583);
-diff --git a/soh/src/code/z_skin_matrix.c b/soh/src/code/z_skin_matrix.c
-index 51b41485..7640cab3 100644
---- a/soh/src/code/z_skin_matrix.c
-+++ b/soh/src/code/z_skin_matrix.c
-@@ -2,6 +2,7 @@
- #include "vt.h"
- 
- #include "soh/frame_interpolation.h"
-+#include "sim/SimdMath.h"
- 
- // clang-format off
- MtxF sMtxFClear = {
-@@ -22,10 +23,7 @@ MtxF sMtxFClear = {
-  * \f]
-  */
- void SkinMatrix_Vec3fMtxFMultXYZW(MtxF* mf, Vec3f* src, Vec3f* xyzDest, f32* wDest) {
--    xyzDest->x = mf->xw + ((src->x * mf->xx) + (src->y * mf->xy) + (src->z * mf->xz));
--    xyzDest->y = mf->yw + ((src->x * mf->yx) + (src->y * mf->yy) + (src->z * mf->yz));
--    xyzDest->z = mf->zw + ((src->x * mf->zx) + (src->y * mf->zy) + (src->z * mf->zz));
--    *wDest = mf->ww + ((src->x * mf->wx) + (src->y * mf->wy) + (src->z * mf->wz));
-+    OotSimd_Vec3fMtxFMultXYZW(&mf->mf[0][0], &src->x, &xyzDest->x, wDest);
- }
- 
- /**
-@@ -37,22 +35,7 @@ void SkinMatrix_Vec3fMtxFMultXYZW(MtxF* mf, Vec3f* src, Vec3f* xyzDest, f32* wDe
-  * \f]
-  */
- void SkinMatrix_Vec3fMtxFMultXYZ(MtxF* mf, Vec3f* src, Vec3f* dest) {
--    f32 mx = mf->xx;
--    f32 my = mf->xy;
--    f32 mz = mf->xz;
--    f32 mw = mf->xw;
--
--    dest->x = mw + ((src->x * mx) + (src->y * my) + (src->z * mz));
--    mx = mf->yx;
--    my = mf->yy;
--    mz = mf->yz;
--    mw = mf->yw;
--    dest->y = mw + ((src->x * mx) + (src->y * my) + (src->z * mz));
--    mx = mf->zx;
--    my = mf->zy;
--    mz = mf->zz;
--    mw = mf->zw;
--    dest->z = mw + ((src->x * mx) + (src->y * my) + (src->z * mz));
-+    OotSimd_Vec3fMtxFMultXYZ(&mf->mf[0][0], &src->x, &dest->x);
- }
- 
- /**
-@@ -60,130 +43,7 @@ void SkinMatrix_Vec3fMtxFMultXYZ(MtxF* mf, Vec3f* src, Vec3f* dest) {
-  * mfB and dest should not be the same matrix.
-  */
- void SkinMatrix_MtxFMtxFMult(MtxF* mfA, MtxF* mfB, MtxF* dest) {
--    f32 cx;
--    f32 cy;
--    f32 cz;
--    f32 cw;
--    //---ROW1---
--    f32 rx = mfA->xx;
--    f32 ry = mfA->xy;
--    f32 rz = mfA->xz;
--    f32 rw = mfA->xw;
--    //--------
--
--    cx = mfB->xx;
--    cy = mfB->yx;
--    cz = mfB->zx;
--    cw = mfB->wx;
--    dest->xx = (rx * cx) + (ry * cy) + (rz * cz) + (rw * cw);
--
--    cx = mfB->xy;
--    cy = mfB->yy;
--    cz = mfB->zy;
--    cw = mfB->wy;
--    dest->xy = (rx * cx) + (ry * cy) + (rz * cz) + (rw * cw);
--
--    cx = mfB->xz;
--    cy = mfB->yz;
--    cz = mfB->zz;
--    cw = mfB->wz;
--    dest->xz = (rx * cx) + (ry * cy) + (rz * cz) + (rw * cw);
--
--    cx = mfB->xw;
--    cy = mfB->yw;
--    cz = mfB->zw;
--    cw = mfB->ww;
--    dest->xw = (rx * cx) + (ry * cy) + (rz * cz) + (rw * cw);
--
--    //---ROW2---
--    rx = mfA->yx;
--    ry = mfA->yy;
--    rz = mfA->yz;
--    rw = mfA->yw;
--    //--------
--    cx = mfB->xx;
--    cy = mfB->yx;
--    cz = mfB->zx;
--    cw = mfB->wx;
--    dest->yx = (rx * cx) + (ry * cy) + (rz * cz) + (rw * cw);
--
--    cx = mfB->xy;
--    cy = mfB->yy;
--    cz = mfB->zy;
--    cw = mfB->wy;
--    dest->yy = (rx * cx) + (ry * cy) + (rz * cz) + (rw * cw);
--
--    cx = mfB->xz;
--    cy = mfB->yz;
--    cz = mfB->zz;
--    cw = mfB->wz;
--    dest->yz = (rx * cx) + (ry * cy) + (rz * cz) + (rw * cw);
--
--    cx = mfB->xw;
--    cy = mfB->yw;
--    cz = mfB->zw;
--    cw = mfB->ww;
--    dest->yw = (rx * cx) + (ry * cy) + (rz * cz) + (rw * cw);
--
--    //---ROW3---
--    rx = mfA->zx;
--    ry = mfA->zy;
--    rz = mfA->zz;
--    rw = mfA->zw;
--    //--------
--    cx = mfB->xx;
--    cy = mfB->yx;
--    cz = mfB->zx;
--    cw = mfB->wx;
--    dest->zx = (rx * cx) + (ry * cy) + (rz * cz) + (rw * cw);
--
--    cx = mfB->xy;
--    cy = mfB->yy;
--    cz = mfB->zy;
--    cw = mfB->wy;
--    dest->zy = (rx * cx) + (ry * cy) + (rz * cz) + (rw * cw);
--
--    cx = mfB->xz;
--    cy = mfB->yz;
--    cz = mfB->zz;
--    cw = mfB->wz;
--    dest->zz = (rx * cx) + (ry * cy) + (rz * cz) + (rw * cw);
--
--    cx = mfB->xw;
--    cy = mfB->yw;
--    cz = mfB->zw;
--    cw = mfB->ww;
--    dest->zw = (rx * cx) + (ry * cy) + (rz * cz) + (rw * cw);
--
--    //---ROW4---
--    rx = mfA->wx;
--    ry = mfA->wy;
--    rz = mfA->wz;
--    rw = mfA->ww;
--    //--------
--    cx = mfB->xx;
--    cy = mfB->yx;
--    cz = mfB->zx;
--    cw = mfB->wx;
--    dest->wx = (rx * cx) + (ry * cy) + (rz * cz) + (rw * cw);
--
--    cx = mfB->xy;
--    cy = mfB->yy;
--    cz = mfB->zy;
--    cw = mfB->wy;
--    dest->wy = (rx * cx) + (ry * cy) + (rz * cz) + (rw * cw);
--
--    cx = mfB->xz;
--    cy = mfB->yz;
--    cz = mfB->zz;
--    cw = mfB->wz;
--    dest->wz = (rx * cx) + (ry * cy) + (rz * cz) + (rw * cw);
--
--    cx = mfB->xw;
--    cy = mfB->yw;
--    cz = mfB->zw;
--    cw = mfB->ww;
--    dest->ww = (rx * cx) + (ry * cy) + (rz * cz) + (rw * cw);
-+    OotSimd_MtxFMtxFMult(&mfA->mf[0][0], &mfB->mf[0][0], &dest->mf[0][0]);
- }
- 
- /**
 diff --git a/soh/src/overlays/misc/ovl_kaleido_scope/z_kaleido_scope_PAL.c b/soh/src/overlays/misc/ovl_kaleido_scope/z_kaleido_scope_PAL.c
 index 5ccfb91a..559230a8 100644
 --- a/soh/src/overlays/misc/ovl_kaleido_scope/z_kaleido_scope_PAL.c

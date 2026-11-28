@@ -90,12 +90,78 @@
       "frames_per_scene": 300,
       "r_update_rate_20hz_invariant": true,
       "scenes": [
-        { "slug": "kokiri_forest", "avg_frame_ms": 3.367, "p99_frame_ms": 6.019, "cpu_sim_ms": 1.396, "gpu_submit_ms": 1.923, "draw_calls": 221.5, "rdp_state_changes": 2070.7, "gpu_state_binds": 380.0, "heap_bytes_delta": 651264, "capture_valid": true },
-        { "slug": "hyrule_field", "avg_frame_ms": 4.054, "p99_frame_ms": 7.198, "cpu_sim_ms": 2.020, "gpu_submit_ms": 1.983, "draw_calls": 159.9, "rdp_state_changes": 1986.6, "gpu_state_binds": 343.9, "heap_bytes_delta": 49152, "capture_valid": true },
-        { "slug": "market_day", "avg_frame_ms": 3.851, "p99_frame_ms": 7.410, "cpu_sim_ms": 1.748, "gpu_submit_ms": 2.054, "draw_calls": 193.4, "rdp_state_changes": 2199.6, "gpu_state_binds": 317.4, "heap_bytes_delta": -2138112, "capture_valid": true },
-        { "slug": "fire_temple", "avg_frame_ms": 3.102, "p99_frame_ms": 6.974, "cpu_sim_ms": 1.575, "gpu_submit_ms": 1.474, "draw_calls": 173.3, "rdp_state_changes": 1417.7, "gpu_state_binds": 270.1, "heap_bytes_delta": -16936960, "capture_valid": true },
-        { "slug": "water_temple", "avg_frame_ms": 4.116, "p99_frame_ms": 6.891, "cpu_sim_ms": 2.100, "gpu_submit_ms": 1.965, "draw_calls": 202.1, "rdp_state_changes": 1682.9, "gpu_state_binds": 389.6, "heap_bytes_delta": -221184, "capture_valid": true },
-        { "slug": "ganons_castle", "avg_frame_ms": 2.956, "p99_frame_ms": 5.346, "cpu_sim_ms": 1.591, "gpu_submit_ms": 1.317, "draw_calls": 136.3, "rdp_state_changes": 915.2, "gpu_state_binds": 220.3, "heap_bytes_delta": -217088, "capture_valid": true }
+        {
+          "slug": "kokiri_forest",
+          "avg_frame_ms": 3.367,
+          "p99_frame_ms": 6.019,
+          "cpu_sim_ms": 1.396,
+          "gpu_submit_ms": 1.923,
+          "draw_calls": 221.5,
+          "rdp_state_changes": 2070.7,
+          "gpu_state_binds": 380.0,
+          "heap_bytes_delta": 651264,
+          "capture_valid": true
+        },
+        {
+          "slug": "hyrule_field",
+          "avg_frame_ms": 4.054,
+          "p99_frame_ms": 7.198,
+          "cpu_sim_ms": 2.02,
+          "gpu_submit_ms": 1.983,
+          "draw_calls": 159.9,
+          "rdp_state_changes": 1986.6,
+          "gpu_state_binds": 343.9,
+          "heap_bytes_delta": 49152,
+          "capture_valid": true
+        },
+        {
+          "slug": "market_day",
+          "avg_frame_ms": 3.851,
+          "p99_frame_ms": 7.41,
+          "cpu_sim_ms": 1.748,
+          "gpu_submit_ms": 2.054,
+          "draw_calls": 193.4,
+          "rdp_state_changes": 2199.6,
+          "gpu_state_binds": 317.4,
+          "heap_bytes_delta": -2138112,
+          "capture_valid": true
+        },
+        {
+          "slug": "fire_temple",
+          "avg_frame_ms": 3.102,
+          "p99_frame_ms": 6.974,
+          "cpu_sim_ms": 1.575,
+          "gpu_submit_ms": 1.474,
+          "draw_calls": 173.3,
+          "rdp_state_changes": 1417.7,
+          "gpu_state_binds": 270.1,
+          "heap_bytes_delta": -16936960,
+          "capture_valid": true
+        },
+        {
+          "slug": "water_temple",
+          "avg_frame_ms": 4.116,
+          "p99_frame_ms": 6.891,
+          "cpu_sim_ms": 2.1,
+          "gpu_submit_ms": 1.965,
+          "draw_calls": 202.1,
+          "rdp_state_changes": 1682.9,
+          "gpu_state_binds": 389.6,
+          "heap_bytes_delta": -221184,
+          "capture_valid": true
+        },
+        {
+          "slug": "ganons_castle",
+          "avg_frame_ms": 2.956,
+          "p99_frame_ms": 5.346,
+          "cpu_sim_ms": 1.591,
+          "gpu_submit_ms": 1.317,
+          "draw_calls": 136.3,
+          "rdp_state_changes": 915.2,
+          "gpu_state_binds": 220.3,
+          "heap_bytes_delta": -217088,
+          "capture_valid": true
+        }
       ],
       "room_cycle_leak_test": {
         "rooms_tested": 20,
@@ -108,48 +174,136 @@
     "M2": {
       "name": "Optimisations Moteur, CPU & Pipeline F3DEX2 (--mod-test=m2)",
       "status": "VALIDATED",
+      "revision": "fix(m2): bisection; only measured or functional gains kept",
       "profile_tested": "Profile_Perf",
       "frames_per_scene": 300,
       "r_update_rate_20hz_invariant": true,
-      "simd_avx2_enabled": true,
-      "simd_bit_exact_parity": true,
-      "spatial_hash_collision_parity": true,
+      "kept": [
+        "shader_disk_cache_v2",
+        "kaleidoscope_1frame_pause",
+        "deterministic_captures",
+        "interleaved_ab_gate"
+      ],
+      "removed_after_bisection": {
+        "rdp_state_dedup": "no frame-time gain (draws -13%), introduced texture-slot invalidation bugs",
+        "max_tri_buffer_1024": "no effect on draws or frame time",
+        "vertex_ring_no_overwrite": "within noise vs DISCARD",
+        "d3d11_state_object_caches": "D3D11 runtime already dedups identical state objects",
+        "simd_avx2": "bit-exact but no measurable gain; /arch:AVX2 portability risk",
+        "spatial_hash_collision": "AT 1.1-1.35 us vs 0.48 us vanilla, OC within noise",
+        "async_room_prefetch": "no gain; 8/25 exit crashes incl. 0xC0000374 vs 0/5 without"
+      },
       "shader_cache": {
-        "disk_file_exists": true,
-        "disk_file_bytes": 176472,
-        "cached_entries": 66,
+        "file": "shader_cache/d3d11_cc_v2.bin",
+        "disk_file_bytes": 160656,
+        "cached_entries": 54,
+        "cold_sync_compiles": 54,
+        "cold_disk_writes": 1,
         "warm_memory_hits": 54,
         "warm_sync_compiles": 0,
-        "loaded_from_disk": true
-      },
-      "ring_buffer": {
-        "no_overwrite_draws": 362361,
-        "discard_wraps": 130
-      },
-      "rdp_deduplication": {
-        "total_deduped_commands": 2265324
-      },
-      "room_prefetch": {
-        "prefetched_rooms": 17,
-        "prefetched_assets": 484
+        "startup_saving_s": 0.41
       },
       "kaleidoscope_1frame_pause": {
         "open_frames": 1,
         "capture_valid": true
       },
+      "captures": {
+        "scene_gameplay_frame": 150,
+        "rng_reseed": "end of Play_Init",
+        "run_to_run_identical": "6/6, max_delta=0"
+      },
+      "ab_vs_m1": {
+        "method": "scripts/bench_ab.ps1 interleaved, 6 rounds, mean of per-scene medians",
+        "m1": {
+          "avg_ms": 2.354,
+          "p99_ms": 5.243,
+          "cpu_ms": 0.841,
+          "gpu_ms": 1.479
+        },
+        "fix_m2": {
+          "avg_ms": 2.362,
+          "p99_ms": 5.164,
+          "cpu_ms": 0.826,
+          "gpu_ms": 1.504
+        },
+        "gate_run": {
+          "m1": {
+            "avg_ms": 4.278,
+            "p99_ms": 9.39,
+            "cpu_ms": 1.71,
+            "gpu_ms": 2.512
+          },
+          "fix_m2": {
+            "avg_ms": 4.187,
+            "p99_ms": 9.027,
+            "cpu_ms": 1.693,
+            "gpu_ms": 2.42
+          },
+          "crashes": "0/6",
+          "result": "PASS"
+        },
+        "total_fix_m2_runs_without_crash": 31
+      },
       "scenes": [
-        { "slug": "kokiri_forest", "avg_frame_ms": 27.611, "p99_frame_ms": 182.562, "cpu_sim_ms": 2.630, "gpu_submit_ms": 14.434, "draw_calls": 183.1, "rdp_state_changes": 1588.8, "rdp_state_deduped": 1036.1, "gpu_state_binds": 380.1, "heap_bytes_delta": -12455936, "capture_valid": true },
-        { "slug": "hyrule_field", "avg_frame_ms": 27.095, "p99_frame_ms": 220.248, "cpu_sim_ms": 2.266, "gpu_submit_ms": 13.704, "draw_calls": 147.1, "rdp_state_changes": 1382.0, "rdp_state_deduped": 979.5, "gpu_state_binds": 344.3, "heap_bytes_delta": -5066752, "capture_valid": true },
-        { "slug": "market_day", "avg_frame_ms": 21.101, "p99_frame_ms": 145.696, "cpu_sim_ms": 2.335, "gpu_submit_ms": 11.371, "draw_calls": 176.6, "rdp_state_changes": 1369.5, "rdp_state_deduped": 1576.2, "gpu_state_binds": 317.6, "heap_bytes_delta": -5656576, "capture_valid": true },
-        { "slug": "fire_temple", "avg_frame_ms": 16.297, "p99_frame_ms": 110.738, "cpu_sim_ms": 2.080, "gpu_submit_ms": 8.235, "draw_calls": 136.9, "rdp_state_changes": 1068.3, "rdp_state_deduped": 751.2, "gpu_state_binds": 253.8, "heap_bytes_delta": 266240, "capture_valid": true },
-        { "slug": "water_temple", "avg_frame_ms": 20.602, "p99_frame_ms": 124.960, "cpu_sim_ms": 2.934, "gpu_submit_ms": 10.548, "draw_calls": 172.2, "rdp_state_changes": 1224.5, "rdp_state_deduped": 988.7, "gpu_state_binds": 389.7, "heap_bytes_delta": -3719168, "capture_valid": true },
-        { "slug": "ganons_castle", "avg_frame_ms": 14.192, "p99_frame_ms": 117.255, "cpu_sim_ms": 1.892, "gpu_submit_ms": 7.557, "draw_calls": 122.5, "rdp_state_changes": 750.6, "rdp_state_deduped": 414.6, "gpu_state_binds": 220.6, "heap_bytes_delta": 49152, "capture_valid": true }
+        {
+          "slug": "kokiri_forest",
+          "m1_avg_ms": 3.062,
+          "avg_frame_ms": 3.211,
+          "m1_p99_ms": 7.333,
+          "p99_frame_ms": 7.219,
+          "draw_calls": 221.6,
+          "capture_valid": true
+        },
+        {
+          "slug": "hyrule_field",
+          "m1_avg_ms": 2.271,
+          "avg_frame_ms": 2.248,
+          "m1_p99_ms": 4.721,
+          "p99_frame_ms": 4.719,
+          "draw_calls": 160.1,
+          "capture_valid": true
+        },
+        {
+          "slug": "market_day",
+          "m1_avg_ms": 2.444,
+          "avg_frame_ms": 2.55,
+          "m1_p99_ms": 5.198,
+          "p99_frame_ms": 5.483,
+          "draw_calls": 193.3,
+          "capture_valid": true
+        },
+        {
+          "slug": "fire_temple",
+          "m1_avg_ms": 2.069,
+          "avg_frame_ms": 1.951,
+          "m1_p99_ms": 4.711,
+          "p99_frame_ms": 3.997,
+          "draw_calls": 164.9,
+          "capture_valid": true
+        },
+        {
+          "slug": "water_temple",
+          "m1_avg_ms": 2.556,
+          "avg_frame_ms": 2.49,
+          "m1_p99_ms": 4.93,
+          "p99_frame_ms": 5.283,
+          "draw_calls": 201.8,
+          "capture_valid": true
+        },
+        {
+          "slug": "ganons_castle",
+          "m1_avg_ms": 1.721,
+          "avg_frame_ms": 1.72,
+          "m1_p99_ms": 4.565,
+          "p99_frame_ms": 4.283,
+          "draw_calls": 136.4,
+          "capture_valid": true
+        }
       ],
       "room_cycle_leak_test": {
         "rooms_tested": 20,
-        "warmup_private_bytes": 811126784,
-        "end_private_bytes": 807305216,
-        "delta_bytes": -3821568,
+        "delta_bytes_cold": 2084864,
+        "delta_bytes_warm": -14569472,
         "passed": true
       }
     },

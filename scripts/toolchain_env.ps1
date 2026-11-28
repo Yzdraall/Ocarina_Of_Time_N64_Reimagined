@@ -18,6 +18,14 @@ if (-not (Test-Path -LiteralPath $vsDevCmd -PathType Leaf)) {
     throw "VsDevCmd.bat not found under '$vsInstall'."
 }
 
+# Ninja records header dependencies by matching cl.exe's /showIncludes prefix byte for byte. CMake detects that
+# prefix once and writes it to rules.ninja in the console code page of the configure process, while cl.exe prints
+# it in the console code page of the build. With a localized cl.exe (e.g. French "Remarque : inclusion du fichier :",
+# whose no-break spaces differ between UTF-8 and OEM code pages) configuring and building from consoles with
+# different code pages silently disables header tracking: editing a .h no longer rebuilds its includers.
+# English diagnostics avoid the problem entirely; VSLANG only takes effect if the English language pack is installed.
+$env:VSLANG = '1033'
+
 $envLines = cmd /c "`"$vsDevCmd`" -arch=x64 -host_arch=x64 -no_logo >nul && set"
 if ($LASTEXITCODE -ne 0) {
     throw "VsDevCmd.bat failed with exit code $LASTEXITCODE."
