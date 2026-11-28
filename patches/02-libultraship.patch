@@ -1,8 +1,16 @@
 diff --git a/include/fast/backends/gfx_direct3d_common.h b/include/fast/backends/gfx_direct3d_common.h
-index d5215c2..d3c324e 100644
+index d5215c2..dc3acba 100644
 --- a/include/fast/backends/gfx_direct3d_common.h
 +++ b/include/fast/backends/gfx_direct3d_common.h
-@@ -118,6 +118,9 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
+@@ -6,6 +6,7 @@
+ #include "../interpreter.h"
+ #include <cstdint>
+ #include <string>
++#include <unordered_map>
+ #include "gfx_rendering_api.h"
+ #include "d3d11.h"
+ #include "d3dcompiler.h"
+@@ -118,6 +119,9 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
      FilteringMode GetTextureFilter() override;
      void SetSrgbMode() override;
      ImTextureID GetTextureById(int id) override;
@@ -12,64 +20,484 @@ index d5215c2..d3c324e 100644
  
      PFN_D3D11_CREATE_DEVICE mDX11CreateDevice;
      Microsoft::WRL::ComPtr<ID3D11DeviceContext> mContext;
-@@ -190,6 +193,12 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
+@@ -179,7 +183,15 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
+     // Previous states (to prevent setting states needlessly)
+ 
+     struct ShaderProgramD3D11* mLastShaderProgram = nullptr;
++    ID3D11Buffer* mLastBoundVertexBuffer = nullptr;
+     uint32_t mLastVertexBufferStride = 0;
++    uint32_t mVertexRingBaseOffset = 0;
++    bool mLastConstantBuffersBound = false;
++    static constexpr uint32_t kVertexRingBufferBytes = 4u * 1024u * 1024u;
++    uint32_t mVertexRingOffset = 0;
++    std::unordered_map<uint32_t, Microsoft::WRL::ComPtr<ID3D11SamplerState>> mSamplerCache;
++    std::unordered_map<uint8_t, Microsoft::WRL::ComPtr<ID3D11DepthStencilState>> mDepthStencilCache;
++    std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID3D11RasterizerState>> mRasterizerCache;
+     Microsoft::WRL::ComPtr<ID3D11BlendState> mLastBlendState = nullptr;
+     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> mLastResourceViews[SHADER_MAX_TEXTURES] = { nullptr, nullptr };
+     Microsoft::WRL::ComPtr<ID3D11SamplerState> mLastSamplerStates[SHADER_MAX_TEXTURES] = { nullptr, nullptr };
+@@ -190,6 +202,13 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
      Microsoft::WRL::ComPtr<ID3D11Texture2D> mReadbackStaging;
      uint32_t mReadbackStagingW = 0;
      uint32_t mReadbackStagingH = 0;
 +
 +    bool mFrameCaptureRequested = false;
 +    bool mFrameCaptureReady = false;
++    bool mShaderPrewarmTriggered = false;
 +    uint32_t mCapturedFrameW = 0;
 +    uint32_t mCapturedFrameH = 0;
 +    std::vector<uint8_t> mCapturedFrameRgba;
  };
  
  std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures& cc_features,
+diff --git a/include/fast/interpreter.h b/include/fast/interpreter.h
+index 4c6a705..992e47b 100644
+--- a/include/fast/interpreter.h
++++ b/include/fast/interpreter.h
+@@ -546,6 +546,7 @@ class Interpreter {
+     std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff> mGetPixelDepthCached; // get_pixel_depth_cached;
+     std::map<std::string, MaskedTextureEntry, std::less<>> mMaskedTextures;
+     std::unordered_map<uintptr_t, int> mFbTextures; // CPU addr -> GPU FB id
++    int mBoundFbId[SHADER_MAX_TEXTURES]{};
+ 
+     const std::unordered_map<Mtx*, MtxF>* mCurMtxReplacements;
+     bool mMarkerOn; // This was originally a debug feature. Now it seems to control s2dex?
+diff --git a/include/ship/resource/ResourceManager.h b/include/ship/resource/ResourceManager.h
+index de921d6..089a43d 100644
+--- a/include/ship/resource/ResourceManager.h
++++ b/include/ship/resource/ResourceManager.h
+@@ -333,6 +333,8 @@ class ResourceManager {
+      */
+     void SetAltAssetsEnabled(bool isEnabled);
+ 
++    void ShutdownThreadPool();
++
+     /**
+      * @brief Loads raw file bytes from the archive, bypassing resource deserialization.
+      * @param identifier Exact resource identifier.
 diff --git a/src/fast/backends/gfx_direct3d11.cpp b/src/fast/backends/gfx_direct3d11.cpp
-index b986332..e2080dd 100644
+index b986332..1e7b3c8 100644
 --- a/src/fast/backends/gfx_direct3d11.cpp
 +++ b/src/fast/backends/gfx_direct3d11.cpp
-@@ -43,6 +43,7 @@
+@@ -43,6 +43,8 @@
  #include "nlohmann/json.hpp"
  
  #include "fast/Fast3dWindow.h"
++#include "gpu/ShaderDiskCache.h"
 +#include "testing/PerfMetrics.h"
  
  #define DEBUG_D3D 0
  
-@@ -688,6 +689,7 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
+@@ -51,6 +53,7 @@ using namespace Microsoft::WRL; // For ComPtr
+ namespace Fast {
  
-         ThrowIfFailed(mDevice->CreateDepthStencilState(&depth_stencil_desc, mDepthStencilState.GetAddressOf()));
+ GfxRenderingAPIDX11::~GfxRenderingAPIDX11() {
++    oot::gpu::ShaderDiskCache::Instance().Shutdown();
+ }
+ 
+ GfxRenderingAPIDX11::GfxRenderingAPIDX11(GfxWindowBackendDXGI* backend) {
+@@ -208,6 +211,13 @@ void GfxRenderingAPIDX11::Init() {
+     }
+     mD3dCompile = (pD3DCompile)GetProcAddress(mCompilerModule, "D3DCompile");
+ 
++#if DEBUG_D3D
++    const UINT initCompileFlags = D3DCOMPILE_DEBUG;
++#else
++    const UINT initCompileFlags = D3DCOMPILE_OPTIMIZATION_LEVEL2;
++#endif
++    oot::gpu::ShaderDiskCache::Instance().Initialize(reinterpret_cast<void*>(mD3dCompile), initCompileFlags);
++
+     // Create D3D11 mDevice
+ 
+     mWindowBackend->CreateFactoryAndDevice(DEBUG_D3D, 11, this, CreateDeviceFunc);
+@@ -220,7 +230,11 @@ void GfxRenderingAPIDX11::Init() {
+         mContext->Flush();
+ 
+         mLastShaderProgram = nullptr;
++        mLastBoundVertexBuffer = nullptr;
+         mLastVertexBufferStride = 0;
++        mVertexRingBaseOffset = 0;
++        mVertexRingOffset = 0;
++        mLastConstantBuffersBound = false;
+         mLastBlendState.Reset();
+         for (int i = 0; i < SHADER_MAX_TEXTURES; i++) {
+             mLastResourceViews[i].Reset();
+@@ -254,16 +268,17 @@ void GfxRenderingAPIDX11::Init() {
+                                                              &mMsaaNumQualityLevels[sample_count - 1]));
+     }
+ 
+-    // Create main vertex buffer
++    // Create persistent dynamic ring vertex buffer (4 MB)
+ 
+     D3D11_BUFFER_DESC vertex_buffer_desc;
+     ZeroMemory(&vertex_buffer_desc, sizeof(D3D11_BUFFER_DESC));
+ 
+     vertex_buffer_desc.Usage = D3D11_USAGE_DYNAMIC;
+-    vertex_buffer_desc.ByteWidth = 256 * 32 * 3 * sizeof(float); // Same as buf_vbo size in gfx_pc
++    vertex_buffer_desc.ByteWidth = kVertexRingBufferBytes;
+     vertex_buffer_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+     vertex_buffer_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+     vertex_buffer_desc.MiscFlags = 0;
++    mVertexRingOffset = 0;
+ 
+     ThrowIfFailed(mDevice->CreateBuffer(&vertex_buffer_desc, nullptr, mVertexBuffer.GetAddressOf()),
+                   mWindowBackend->GetWindowHandle(), "Failed to create vertex buffer.");
+@@ -391,47 +406,37 @@ struct ShaderProgram* GfxRenderingAPIDX11::CreateAndLoadNewShader(uint64_t shade
+     CCFeatures cc_features;
+     gfx_cc_get_features(shader_id0, shader_id1, &cc_features);
+ 
+-    char* buf;
+-    size_t len, numFloats;
+-
+-    auto shader = gfx_direct3d_common_build_shader(numFloats, cc_features, false,
+-                                                   mCurrentFilterMode == FILTER_THREE_POINT, mSrgbMode);
+-
+-    buf = shader.data();
+-    len = shader.size();
+-
+-    ComPtr<ID3DBlob> vs, ps;
+-    ComPtr<ID3DBlob> error_blob;
++    size_t numFloats = 0;
++    const bool threePoint = (mCurrentFilterMode == FILTER_THREE_POINT);
++    auto shader = gfx_direct3d_common_build_shader(numFloats, cc_features, false, threePoint, mSrgbMode);
+ 
+ #if DEBUG_D3D
+-    UINT compile_flags = D3DCOMPILE_DEBUG;
++    const UINT compile_flags = D3DCOMPILE_DEBUG;
+ #else
+-    UINT compile_flags = D3DCOMPILE_OPTIMIZATION_LEVEL2;
++    const UINT compile_flags = D3DCOMPILE_OPTIMIZATION_LEVEL2;
+ #endif
+-
+-    HRESULT hr = mD3dCompile(buf, len, nullptr, nullptr, nullptr, "VSMain", "vs_4_0", compile_flags, 0,
+-                             vs.GetAddressOf(), error_blob.GetAddressOf());
+-
+-    if (FAILED(hr)) {
+-        char* err = (char*)error_blob->GetBufferPointer();
+-        MessageBoxA(mWindowBackend->GetWindowHandle(), err, "Error", MB_OK | MB_ICONERROR);
+-        throw Ship::HResultException(hr, "Vertex shader compilation failed");
++    const uint32_t optionsMask =
++        (threePoint ? 1u : 0u) | (mSrgbMode ? 2u : 0u) | ((compile_flags & D3DCOMPILE_DEBUG) ? 4u : 0u);
++
++    oot::gpu::CompiledShaderPair compiled{};
++    bool wasCacheHit = false;
++    std::string compileErr;
++    if (!oot::gpu::ShaderDiskCache::Instance().GetOrCompile(shader_id0, shader_id1, optionsMask, shader, compiled,
++                                                            wasCacheHit, compileErr)) {
++        MessageBoxA(mWindowBackend->GetWindowHandle(), compileErr.c_str(), "Error", MB_OK | MB_ICONERROR);
++        throw Ship::HResultException(E_FAIL, "Shader compilation failed");
+     }
+-
+-    hr = mD3dCompile(buf, len, nullptr, nullptr, nullptr, "PSMain", "ps_4_0", compile_flags, 0, ps.GetAddressOf(),
+-                     error_blob.GetAddressOf());
+-
+-    if (FAILED(hr)) {
+-        char* err = (char*)error_blob->GetBufferPointer();
+-        MessageBoxA(mWindowBackend->GetWindowHandle(), err, "Error", MB_OK | MB_ICONERROR);
+-        throw Ship::HResultException(hr, "Pixel shader compilation failed");
++    if (wasCacheHit) {
++        OotPerf_RecordShaderCacheHit();
++    } else {
++        OotPerf_RecordShaderSyncCompile();
+     }
+ 
+     struct ShaderProgramD3D11* prg = &mShaderProgramPool[std::make_pair(shader_id0, shader_id1)];
+ 
+-    ThrowIfFailed(mDevice->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr,
++    ThrowIfFailed(mDevice->CreateVertexShader(compiled.vsBytecode.data(), compiled.vsBytecode.size(), nullptr,
+                                               prg->vertex_shader.GetAddressOf()));
+-    ThrowIfFailed(mDevice->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr,
++    ThrowIfFailed(mDevice->CreatePixelShader(compiled.psBytecode.data(), compiled.psBytecode.size(), nullptr,
+                                              prg->pixel_shader.GetAddressOf()));
+ 
+     // Input Layout
+@@ -485,7 +490,7 @@ struct ShaderProgram* GfxRenderingAPIDX11::CreateAndLoadNewShader(uint64_t shade
+         ied[ied_index++] = { "INPUT", i, format, 0, D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0 };
+     }
+ 
+-    ThrowIfFailed(mDevice->CreateInputLayout(ied, ied_index, vs->GetBufferPointer(), vs->GetBufferSize(),
++    ThrowIfFailed(mDevice->CreateInputLayout(ied, ied_index, compiled.vsBytecode.data(), compiled.vsBytecode.size(),
+                                              prg->input_layout.GetAddressOf()));
+ 
+     // Blend state
+@@ -602,27 +607,30 @@ void GfxRenderingAPIDX11::UploadTexture(const uint8_t* rgba32_buf, uint32_t widt
+ }
+ 
+ void GfxRenderingAPIDX11::SetSamplerParameters(int tile, bool linear_filter, uint32_t cms, uint32_t cmt) {
+-    D3D11_SAMPLER_DESC sampler_desc;
+-    ZeroMemory(&sampler_desc, sizeof(D3D11_SAMPLER_DESC));
+-
+-    sampler_desc.Filter = linear_filter && mCurrentFilterMode == FILTER_LINEAR ? D3D11_FILTER_MIN_MAG_MIP_LINEAR
+-                                                                               : D3D11_FILTER_MIN_MAG_MIP_POINT;
+-
+-    sampler_desc.AddressU = gfx_cm_to_d3d11(cms);
+-    sampler_desc.AddressV = gfx_cm_to_d3d11(cmt);
+-    sampler_desc.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+-    sampler_desc.MinLOD = 0;
+-    sampler_desc.MaxLOD = D3D11_FLOAT32_MAX;
++    const D3D11_FILTER filter =
++        linear_filter && mCurrentFilterMode == FILTER_LINEAR ? D3D11_FILTER_MIN_MAG_MIP_LINEAR : D3D11_FILTER_MIN_MAG_MIP_POINT;
++    const D3D11_TEXTURE_ADDRESS_MODE addrU = gfx_cm_to_d3d11(cms);
++    const D3D11_TEXTURE_ADDRESS_MODE addrV = gfx_cm_to_d3d11(cmt);
++    const uint32_t key =
++        (filter == D3D11_FILTER_MIN_MAG_MIP_LINEAR ? 1u : 0u) | (static_cast<uint32_t>(addrU) << 1) |
++        (static_cast<uint32_t>(addrV) << 5);
++
++    ComPtr<ID3D11SamplerState>& cachedSampler = mSamplerCache[key];
++    if (!cachedSampler) {
++        D3D11_SAMPLER_DESC sampler_desc;
++        ZeroMemory(&sampler_desc, sizeof(D3D11_SAMPLER_DESC));
++        sampler_desc.Filter = filter;
++        sampler_desc.AddressU = addrU;
++        sampler_desc.AddressV = addrV;
++        sampler_desc.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
++        sampler_desc.MinLOD = 0;
++        sampler_desc.MaxLOD = D3D11_FLOAT32_MAX;
++        ThrowIfFailed(mDevice->CreateSamplerState(&sampler_desc, cachedSampler.GetAddressOf()));
++    }
+ 
+     TextureData* texture_data = &mTextures[mCurrentTextureIds[tile]];
+     texture_data->linear_filtering = linear_filter;
+-
+-    // This function is called twice per texture, the first one only to set default values.
+-    // Maybe that could be skipped? Anyway, make sure to release the first default sampler
+-    // state before setting the actual one.
+-    texture_data->sampler_state.Reset();
+-
+-    ThrowIfFailed(mDevice->CreateSamplerState(&sampler_desc, texture_data->sampler_state.GetAddressOf()));
++    texture_data->sampler_state = cachedSampler;
+ }
+ 
+ void GfxRenderingAPIDX11::SetDepthTestAndMask(bool depth_test, bool depth_mask) {
+@@ -673,89 +681,102 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
+         mLastDepthTest = mCurrentDepthTest;
+         mLastDepthMask = mCurrentDepthMask;
+ 
+-        mDepthStencilState.Reset();
+-
+-        D3D11_DEPTH_STENCIL_DESC depth_stencil_desc;
+-        ZeroMemory(&depth_stencil_desc, sizeof(D3D11_DEPTH_STENCIL_DESC));
+-
+-        depth_stencil_desc.DepthEnable = mCurrentDepthTest || mCurrentDepthMask;
+-        depth_stencil_desc.DepthWriteMask =
+-            mCurrentDepthMask ? D3D11_DEPTH_WRITE_MASK_ALL : D3D11_DEPTH_WRITE_MASK_ZERO;
+-        depth_stencil_desc.DepthFunc = mCurrentDepthTest
+-                                           ? (mCurrentZmodeDecal ? D3D11_COMPARISON_LESS_EQUAL : D3D11_COMPARISON_LESS)
+-                                           : D3D11_COMPARISON_ALWAYS;
+-        depth_stencil_desc.StencilEnable = false;
+-
+-        ThrowIfFailed(mDevice->CreateDepthStencilState(&depth_stencil_desc, mDepthStencilState.GetAddressOf()));
++        const uint8_t dsKey = (mCurrentDepthTest ? 1u : 0u) | (mCurrentDepthMask ? 2u : 0u) |
++                              (mCurrentZmodeDecal ? 4u : 0u);
++        ComPtr<ID3D11DepthStencilState>& cachedDs = mDepthStencilCache[dsKey];
++        if (!cachedDs) {
++            D3D11_DEPTH_STENCIL_DESC depth_stencil_desc;
++            ZeroMemory(&depth_stencil_desc, sizeof(D3D11_DEPTH_STENCIL_DESC));
++
++            depth_stencil_desc.DepthEnable = mCurrentDepthTest || mCurrentDepthMask;
++            depth_stencil_desc.DepthWriteMask =
++                mCurrentDepthMask ? D3D11_DEPTH_WRITE_MASK_ALL : D3D11_DEPTH_WRITE_MASK_ZERO;
++            depth_stencil_desc.DepthFunc = mCurrentDepthTest
++                                               ? (mCurrentZmodeDecal ? D3D11_COMPARISON_LESS_EQUAL : D3D11_COMPARISON_LESS)
++                                               : D3D11_COMPARISON_ALWAYS;
++            depth_stencil_desc.StencilEnable = false;
++
++            ThrowIfFailed(mDevice->CreateDepthStencilState(&depth_stencil_desc, cachedDs.GetAddressOf()));
++        }
++        mDepthStencilState = cachedDs;
          mContext->OMSetDepthStencilState(mDepthStencilState.Get(), 0);
 +        OotPerf_RecordGpuStateBind();
      }
  
      if (mLastZmodeDecal != mCurrentZmodeDecal) {
-@@ -728,6 +730,7 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
+         mLastZmodeDecal = mCurrentZmodeDecal;
  
-         ThrowIfFailed(mDevice->CreateRasterizerState(&rasterizer_desc, mRasterizerState.GetAddressOf()));
+-        mRasterizerState.Reset();
+-
+-        D3D11_RASTERIZER_DESC rasterizer_desc;
+-        ZeroMemory(&rasterizer_desc, sizeof(D3D11_RASTERIZER_DESC));
+-
+-        rasterizer_desc.FillMode = D3D11_FILL_SOLID;
+-        rasterizer_desc.CullMode = D3D11_CULL_NONE;
+-        rasterizer_desc.FrontCounterClockwise = true;
+-        rasterizer_desc.DepthBias = 0;
+-        // SSDB = SlopeScaledDepthBias 120 leads to -2 at 240p which is the same as N64 mode which has very little
+-        // fighting
+-        const int n64modeFactor = 120;
+-        const int noVanishFactor = 100;
+-        float SSDB = -2;
+-
+-        switch (Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(CVAR_Z_FIGHTING_MODE, 0)) {
+-            case 1: // scaled z-fighting (N64 mode like)
+-                SSDB = -1.0f * (float)mRenderTargetHeight / n64modeFactor;
+-                break;
+-            case 2: // no vanishing paths
+-                SSDB = -1.0f * (float)mRenderTargetHeight / noVanishFactor;
+-                break;
+-            case 0: // disabled
+-            default:
+-                SSDB = -2;
++        const int zFightingMode =
++            Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(CVAR_Z_FIGHTING_MODE, 0);
++        const uint64_t rsKey = (mCurrentZmodeDecal ? 1ULL : 0ULL) |
++                               (static_cast<uint64_t>(zFightingMode & 0x3) << 1) |
++                               (static_cast<uint64_t>(mRenderTargetHeight & 0xFFFF) << 4);
++        ComPtr<ID3D11RasterizerState>& cachedRs = mRasterizerCache[rsKey];
++        if (!cachedRs) {
++            D3D11_RASTERIZER_DESC rasterizer_desc;
++            ZeroMemory(&rasterizer_desc, sizeof(D3D11_RASTERIZER_DESC));
++
++            rasterizer_desc.FillMode = D3D11_FILL_SOLID;
++            rasterizer_desc.CullMode = D3D11_CULL_NONE;
++            rasterizer_desc.FrontCounterClockwise = true;
++            rasterizer_desc.DepthBias = 0;
++            const int n64modeFactor = 120;
++            const int noVanishFactor = 100;
++            float SSDB = -2;
++
++            switch (zFightingMode) {
++                case 1: // scaled z-fighting (N64 mode like)
++                    SSDB = -1.0f * (float)mRenderTargetHeight / n64modeFactor;
++                    break;
++                case 2: // no vanishing paths
++                    SSDB = -1.0f * (float)mRenderTargetHeight / noVanishFactor;
++                    break;
++                case 0: // disabled
++                default:
++                    SSDB = -2;
++            }
++            rasterizer_desc.SlopeScaledDepthBias = mCurrentZmodeDecal ? SSDB : 0.0f;
++            rasterizer_desc.DepthBiasClamp = 0.0f;
++            rasterizer_desc.DepthClipEnable = false;
++            rasterizer_desc.ScissorEnable = true;
++            rasterizer_desc.MultisampleEnable = false;
++            rasterizer_desc.AntialiasedLineEnable = false;
++
++            ThrowIfFailed(mDevice->CreateRasterizerState(&rasterizer_desc, cachedRs.GetAddressOf()));
+         }
+-        rasterizer_desc.SlopeScaledDepthBias = mCurrentZmodeDecal ? SSDB : 0.0f;
+-        rasterizer_desc.DepthBiasClamp = 0.0f;
+-        rasterizer_desc.DepthClipEnable = false;
+-        rasterizer_desc.ScissorEnable = true;
+-        rasterizer_desc.MultisampleEnable = false;
+-        rasterizer_desc.AntialiasedLineEnable = false;
+-
+-        ThrowIfFailed(mDevice->CreateRasterizerState(&rasterizer_desc, mRasterizerState.GetAddressOf()));
++        mRasterizerState = cachedRs;
          mContext->RSSetState(mRasterizerState.Get());
 +        OotPerf_RecordGpuStateBind();
      }
  
      bool textures_changed = false;
-@@ -743,6 +746,7 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
-             if (mLastResourceViews[i].Get() != mTextures[mCurrentTextureIds[i]].resource_view.Get()) {
-                 mLastResourceViews[i] = mTextures[mCurrentTextureIds[i]].resource_view.Get();
-                 mContext->PSSetShaderResources(i, 1, mTextures[mCurrentTextureIds[i]].resource_view.GetAddressOf());
-+                OotPerf_RecordGpuStateBind();
  
-                 if (mCurrentFilterMode == FILTER_THREE_POINT) {
-                     mPerDrawCbData.mTextures[i].width = mTextures[mCurrentTextureIds[i]].width;
-@@ -753,6 +757,7 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
- 
-                 if (mLastSamplerStates[i].Get() != mTextures[mCurrentTextureIds[i]].sampler_state.Get()) {
-                     mLastSamplerStates[i] = mTextures[mCurrentTextureIds[i]].sampler_state.Get();
-+                    OotPerf_RecordGpuStateBind();
-                 }
+     for (int i = 0; i < SHADER_MAX_TEXTURES; i++) {
+         if (mShaderProgram->usedTextures[i]) {
+-            // mTextures is append-only (NewTexture just resizes +1, DeleteTexture is a no-op),
+-            // so this is really just catching stale IDs left over from before we zero-initialized
+-            // mCurrentTextureIds. No entries are ever removed, so gaps aren't a concern.
+             if (mCurrentTextureIds[i] >= mTextures.size()) {
+                 continue;
              }
-             mContext->PSSetSamplers(i, 1, mTextures[mCurrentTextureIds[i]].sampler_state.GetAddressOf());
-@@ -800,10 +805,12 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
+-            if (mLastResourceViews[i].Get() != mTextures[mCurrentTextureIds[i]].resource_view.Get()) {
+-                mLastResourceViews[i] = mTextures[mCurrentTextureIds[i]].resource_view.Get();
+-                mContext->PSSetShaderResources(i, 1, mTextures[mCurrentTextureIds[i]].resource_view.GetAddressOf());
+-
+-                if (mCurrentFilterMode == FILTER_THREE_POINT) {
+-                    mPerDrawCbData.mTextures[i].width = mTextures[mCurrentTextureIds[i]].width;
+-                    mPerDrawCbData.mTextures[i].height = mTextures[mCurrentTextureIds[i]].height;
+-                    mPerDrawCbData.mTextures[i].linear_filtering = mTextures[mCurrentTextureIds[i]].linear_filtering;
++            const TextureData& tex = mTextures[mCurrentTextureIds[i]];
++            if (mLastResourceViews[i].Get() != tex.resource_view.Get()) {
++                mLastResourceViews[i] = tex.resource_view.Get();
++                mContext->PSSetShaderResources(i, 1, tex.resource_view.GetAddressOf());
++                OotPerf_RecordGpuStateBind();
++
++                if (mCurrentFilterMode == FILTER_THREE_POINT &&
++                    (mPerDrawCbData.mTextures[i].width != tex.width ||
++                     mPerDrawCbData.mTextures[i].height != tex.height ||
++                     mPerDrawCbData.mTextures[i].linear_filtering != static_cast<uint32_t>(tex.linear_filtering))) {
++                    mPerDrawCbData.mTextures[i].width = tex.width;
++                    mPerDrawCbData.mTextures[i].height = tex.height;
++                    mPerDrawCbData.mTextures[i].linear_filtering = tex.linear_filtering;
+                     textures_changed = true;
+                 }
+-
+-                if (mLastSamplerStates[i].Get() != mTextures[mCurrentTextureIds[i]].sampler_state.Get()) {
+-                    mLastSamplerStates[i] = mTextures[mCurrentTextureIds[i]].sampler_state.Get();
+-                }
+             }
+-            mContext->PSSetSamplers(i, 1, mTextures[mCurrentTextureIds[i]].sampler_state.GetAddressOf());
++            if (mLastSamplerStates[i].Get() != tex.sampler_state.Get()) {
++                mLastSamplerStates[i] = tex.sampler_state.Get();
++                mContext->PSSetSamplers(i, 1, tex.sampler_state.GetAddressOf());
++                OotPerf_RecordGpuStateBind();
++            }
+         }
+     }
+ 
+@@ -779,20 +800,53 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
+         mPrimDepthDirty = false;
+     }
+ 
+-    // Set vertex buffer data
++    // Persistent 4 MB vertex ring buffer: use NO_OVERWRITE + startVertex until wrap, then DISCARD
++    const uint32_t stride = mShaderProgram->numFloats * sizeof(float);
++    const uint32_t vertexDataBytes = static_cast<uint32_t>(buf_vbo_len * sizeof(float));
++    bool needRebindVb = (mLastBoundVertexBuffer != mVertexBuffer.Get() || mLastVertexBufferStride != stride);
++
++    uint32_t writeOffset = 0;
++    uint32_t startVertex = 0;
++    D3D11_MAP mapMode = D3D11_MAP_WRITE_NO_OVERWRITE;
++    bool didDiscardWrap = false;
++
++    if (needRebindVb) {
++        writeOffset = (mVertexRingOffset + 15u) & ~15u;
++        if (writeOffset + vertexDataBytes > kVertexRingBufferBytes) {
++            writeOffset = 0;
++            mapMode = D3D11_MAP_WRITE_DISCARD;
++            didDiscardWrap = true;
++        }
++        mVertexRingBaseOffset = writeOffset;
++        startVertex = 0;
++    } else {
++        const uint32_t delta =
++            (mVertexRingOffset >= mVertexRingBaseOffset) ? (mVertexRingOffset - mVertexRingBaseOffset) : 0u;
++        startVertex = (delta + stride - 1u) / stride;
++        writeOffset = mVertexRingBaseOffset + startVertex * stride;
++        if (writeOffset + vertexDataBytes > kVertexRingBufferBytes) {
++            writeOffset = 0;
++            mVertexRingBaseOffset = 0;
++            startVertex = 0;
++            mapMode = D3D11_MAP_WRITE_DISCARD;
++            didDiscardWrap = true;
++            needRebindVb = true;
++        }
++    }
+ 
+     D3D11_MAPPED_SUBRESOURCE ms;
+     ZeroMemory(&ms, sizeof(D3D11_MAPPED_SUBRESOURCE));
+-    mContext->Map(mVertexBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms);
+-    memcpy(ms.pData, buf_vbo, buf_vbo_len * sizeof(float));
++    ThrowIfFailed(mContext->Map(mVertexBuffer.Get(), 0, mapMode, 0, &ms));
++    memcpy(static_cast<uint8_t*>(ms.pData) + writeOffset, buf_vbo, vertexDataBytes);
+     mContext->Unmap(mVertexBuffer.Get(), 0);
++    mVertexRingOffset = writeOffset + vertexDataBytes;
++    OotPerf_RecordRingBufferDraw(didDiscardWrap ? 1 : 0);
+ 
+-    uint32_t stride = mShaderProgram->numFloats * sizeof(float);
+-    uint32_t offset = 0;
+-
+-    if (mLastVertexBufferStride != stride) {
++    if (needRebindVb) {
++        mLastBoundVertexBuffer = mVertexBuffer.Get();
+         mLastVertexBufferStride = stride;
+-        mContext->IASetVertexBuffers(0, 1, mVertexBuffer.GetAddressOf(), &stride, &offset);
++        uint32_t vbOffset = mVertexRingBaseOffset;
++        mContext->IASetVertexBuffers(0, 1, mVertexBuffer.GetAddressOf(), &stride, &vbOffset);
+     }
+ 
+     if (mLastShaderProgram != mShaderProgram) {
+@@ -800,10 +854,12 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
          mContext->IASetInputLayout(mShaderProgram->input_layout.Get());
          mContext->VSSetShader(mShaderProgram->vertex_shader.Get(), 0, 0);
          mContext->PSSetShader(mShaderProgram->pixel_shader.Get(), 0, 0);
@@ -82,15 +510,63 @@ index b986332..e2080dd 100644
          }
      }
  
-@@ -813,6 +820,7 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
+@@ -812,7 +868,8 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
+         mContext->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
      }
  
-     mContext->Draw(buf_vbo_num_tris * 3, 0);
+-    mContext->Draw(buf_vbo_num_tris * 3, 0);
++    mContext->Draw(buf_vbo_num_tris * 3, startVertex);
 +    OotPerf_RecordDrawCall();
  }
  
  void GfxRenderingAPIDX11::OnResize() {
-@@ -832,6 +840,10 @@ void GfxRenderingAPIDX11::StartFrame() {
+@@ -820,7 +877,44 @@ void GfxRenderingAPIDX11::OnResize() {
+ }
+ 
+ void GfxRenderingAPIDX11::StartFrame() {
+-    // Set per-frame constant buffer
++    if (!mShaderPrewarmTriggered) {
++        mShaderPrewarmTriggered = true;
++        static constexpr struct {
++            uint64_t id0;
++            uint64_t id1;
++        } kCommonCcPresets[] = {
++            { 0x0000000001122021ULL, 0x0000000000000000ULL },
++            { 0x0000000001122021ULL, 0x0000000000000001ULL },
++            { 0x0000000001122021ULL, 0x0000000000000003ULL },
++            { 0x0000000001122021ULL, 0x0000000000000012ULL },
++            { 0x0000000001144041ULL, 0x0000000000000001ULL },
++            { 0x0000000001133031ULL, 0x0000000000000001ULL },
++            { 0x0000000000000000ULL, 0x0000000000000000ULL },
++            { 0x0000000000000000ULL, 0x0000000000000001ULL },
++            { 0x0000000001122022ULL, 0x0000000000000001ULL },
++            { 0x0112202101122021ULL, 0x0000000000000010ULL },
++            { 0x0112202101122021ULL, 0x0000000000000011ULL },
++            { 0x0112202101122021ULL, 0x0000000000000013ULL },
++        };
++        const bool threePoint = (mCurrentFilterMode == FILTER_THREE_POINT);
++        const uint32_t optionsMask = (threePoint ? 1u : 0u) | (mSrgbMode ? 2u : 0u) | (DEBUG_D3D ? 4u : 0u);
++        auto& diskCache = oot::gpu::ShaderDiskCache::Instance();
++        std::vector<oot::gpu::PrewarmShaderJob> jobs;
++        for (const auto& preset : kCommonCcPresets) {
++            if (!diskCache.Contains(preset.id0, preset.id1, optionsMask)) {
++                CCFeatures cc{};
++                gfx_cc_get_features(preset.id0, preset.id1, &cc);
++                size_t dummyFloats = 0;
++                jobs.push_back({ preset.id0, preset.id1, optionsMask,
++                                 gfx_direct3d_common_build_shader(dummyFloats, cc, false, threePoint, mSrgbMode) });
++            }
++        }
++        diskCache.StartAsyncPrewarm(std::move(jobs));
++    }
++
++    mLastBoundVertexBuffer = nullptr;
++    mVertexRingBaseOffset = 0;
++    // Set per-frame constant buffer once at frame start
+     ID3D11Buffer* buffers[3] = { mPerFrameCb.Get(), mPerDrawCb.Get(), mPerPrimDepthCb.Get() };
+     mContext->PSSetConstantBuffers(0, 3, buffers);
+ 
+@@ -832,6 +926,11 @@ void GfxRenderingAPIDX11::StartFrame() {
  }
  
  void GfxRenderingAPIDX11::EndFrame() {
@@ -98,10 +574,11 @@ index b986332..e2080dd 100644
 +        mFrameCaptureReady = CaptureFramebufferRGBA8(mCapturedFrameW, mCapturedFrameH, mCapturedFrameRgba);
 +        mFrameCaptureRequested = false;
 +    }
++    oot::gpu::ShaderDiskCache::Instance().FlushToDisk();
      mContext->Flush();
  }
  
-@@ -1239,6 +1251,97 @@ void GfxRenderingAPIDX11::SetSrgbMode() {
+@@ -1239,6 +1338,97 @@ void GfxRenderingAPIDX11::SetSrgbMode() {
      mSrgbMode = true;
  }
  
@@ -253,18 +730,108 @@ index 09c04da..90eefbd 100644
      // V-Sync) breaks VRR and introduces even more input lag than capping via normal V-Sync does. Get the present
      // interval the user wants instead (V-Sync toggle).
 diff --git a/src/fast/interpreter.cpp b/src/fast/interpreter.cpp
-index 730b6f2..e287ef3 100644
+index 730b6f2..d31f6cb 100644
 --- a/src/fast/interpreter.cpp
 +++ b/src/fast/interpreter.cpp
-@@ -37,6 +37,7 @@
+@@ -37,6 +37,8 @@
  #include "ship/utils/Utils.h"
  #include "ship/Context.h"
  #include "ship/config/ConsoleVariable.h"
++#include "sim/SimdMath.h"
 +#include "testing/PerfMetrics.h"
  
  #include "libultraship/libultra/os.h"
  
-@@ -1483,6 +1484,7 @@ void Interpreter::CalculateNormalDir(const F3DLight_t* light, float coeffs[3]) {
+@@ -111,12 +113,13 @@ static std::string GetPathWithoutFileName(char* filePath) {
+     return filePath;
+ }
+ 
+-constexpr size_t MAX_TRI_BUFFER = 256;
++constexpr size_t MAX_TRI_BUFFER = 1024;
+ 
+ Interpreter::Interpreter() {
+     mRsp = new RSP();
+     mRdp = new RDP();
+     mBufVbo = new float[MAX_TRI_BUFFER * (32 * 3)];
++    std::fill(std::begin(mBoundFbId), std::end(mBoundFbId), -1);
+ }
+ 
+ Interpreter::~Interpreter() {
+@@ -486,6 +489,7 @@ void Interpreter::TextureCacheClear() {
+     mTextureCache.map.reserve(TEXTURE_CACHE_MAX_SIZE);
+     // Null rendering-state pointers — they pointed into map nodes that are now freed.
+     std::fill(std::begin(mRenderingState.mTextures), std::end(mRenderingState.mTextures), nullptr);
++    std::fill(std::begin(mBoundFbId), std::end(mBoundFbId), -1);
+ }
+ 
+ void Interpreter::ShaderCacheClear() {
+@@ -497,13 +501,23 @@ bool Interpreter::TextureCacheLookup(int i, const TextureCacheKey& key) {
+     TextureCacheNode** n = &mRenderingState.mTextures[i];
+ 
+     if (it != mTextureCache.map.end()) {
++        if (&*it == *n && i >= 0 && i < SHADER_MAX_TEXTURES && mBoundFbId[i] == -1) {
++            mTextureCache.lru.splice(mTextureCache.lru.end(), mTextureCache.lru, it->second.lru_location);
++            OotPerf_RecordRdpStateDeduped();
++            return true;
++        }
++        Flush();
+         mRapi->SelectTexture(i, it->second.texture_id);
++        if (i >= 0 && i < SHADER_MAX_TEXTURES) {
++            mBoundFbId[i] = -1;
++        }
+         *n = &*it;
+         mTextureCache.lru.splice(mTextureCache.lru.end(), mTextureCache.lru,
+                                  it->second.lru_location); // move to back
+         return true;
+     }
+ 
++    Flush();
+     if (mTextureCache.map.size() >= TEXTURE_CACHE_MAX_SIZE) {
+         // Remove the texture that was least recently used
+         it = mTextureCache.lru.front().it;
+@@ -530,6 +544,9 @@ bool Interpreter::TextureCacheLookup(int i, const TextureCacheKey& key) {
+     node->second.lru_location = mTextureCache.lru.insert(mTextureCache.lru.end(), { it });
+ 
+     mRapi->SelectTexture(i, texture_id);
++    if (i >= 0 && i < SHADER_MAX_TEXTURES) {
++        mBoundFbId[i] = -1;
++    }
+     mRapi->SetSamplerParameters(i, false, 0, 0);
+     *n = node;
+     return false;
+@@ -1268,10 +1285,16 @@ void Interpreter::ImportTexture(int i, int tile, bool importReplacement) {
+         if (fbIt != mFbTextures.end()) {
+             Flush();
+             mRapi->SelectTextureFb(fbIt->second);
++            if (i >= 0 && i < SHADER_MAX_TEXTURES) {
++                mBoundFbId[i] = fbIt->second;
++            }
+             mRdp->textures_changed[i] = false;
+             return;
+         }
+     }
++    if (i >= 0 && i < SHADER_MAX_TEXTURES) {
++        mBoundFbId[i] = -1;
++    }
+ 
+     if (origAddr == nullptr) {
+         // Try the other TMEM slot -- some multi-tile setups only load one slot
+@@ -1465,13 +1488,7 @@ void Interpreter::TransposedMatrixMul(float res[3], const float a[3], const floa
+ }
+ 
+ void Interpreter::MatrixMul(float res[4][4], const float a[4][4], const float b[4][4]) {
+-    float tmp[4][4];
+-    for (int i = 0; i < 4; i++) {
+-        for (int j = 0; j < 4; j++) {
+-            tmp[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j] + a[i][3] * b[3][j];
+-        }
+-    }
+-    memcpy(res, tmp, sizeof(tmp));
++    OotSimd_InterpreterMatrixMul(res, a, b);
+ }
+ 
+ void Interpreter::CalculateNormalDir(const F3DLight_t* light, float coeffs[3]) {
+@@ -1483,6 +1500,7 @@ void Interpreter::CalculateNormalDir(const F3DLight_t* light, float coeffs[3]) {
  }
  
  void Interpreter::GfxSpMatrix(uint8_t parameters, const int32_t* addr) {
@@ -272,51 +839,371 @@ index 730b6f2..e287ef3 100644
      float matrix[4][4];
  
      if (auto it = mCurMtxReplacements->find((Mtx*)addr); it != mCurMtxReplacements->end()) {
-@@ -2285,6 +2287,7 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
+@@ -1516,6 +1534,10 @@ void Interpreter::GfxSpMatrix(uint8_t parameters, const int32_t* addr) {
+ 
+     if (parameters & mtx_projection) {
+         if (parameters & mtx_load) {
++            if (memcmp(mRsp->P_matrix, matrix, sizeof(matrix)) == 0) {
++                OotPerf_RecordRdpStateDeduped();
++                return;
++            }
+             memcpy(mRsp->P_matrix, matrix, sizeof(matrix));
+         } else {
+             MatrixMul(mRsp->P_matrix, matrix, mRsp->P_matrix);
+@@ -1527,8 +1549,14 @@ void Interpreter::GfxSpMatrix(uint8_t parameters, const int32_t* addr) {
+                    mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 2], sizeof(matrix));
+         }
+         if (parameters & mtx_load) {
+-            if (mRsp->modelview_matrix_stack_size == 0)
++            if (mRsp->modelview_matrix_stack_size == 0) {
+                 ++mRsp->modelview_matrix_stack_size;
++            } else if (!(parameters & mtx_push) &&
++                       memcmp(mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1], matrix,
++                              sizeof(matrix)) == 0) {
++                OotPerf_RecordRdpStateDeduped();
++                return;
++            }
+             memcpy(mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1], matrix, sizeof(matrix));
+         } else {
+             MatrixMul(mRsp->modelview_matrix_stack[mRsp->modelview_matrix_stack_size - 1], matrix,
+@@ -1587,14 +1615,13 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
+             return;
+         }
+ 
+-        float x = v->ob[0] * mRsp->MP_matrix[0][0] + v->ob[1] * mRsp->MP_matrix[1][0] +
+-                  v->ob[2] * mRsp->MP_matrix[2][0] + mRsp->MP_matrix[3][0];
+-        float y = v->ob[0] * mRsp->MP_matrix[0][1] + v->ob[1] * mRsp->MP_matrix[1][1] +
+-                  v->ob[2] * mRsp->MP_matrix[2][1] + mRsp->MP_matrix[3][1];
+-        float z = v->ob[0] * mRsp->MP_matrix[0][2] + v->ob[1] * mRsp->MP_matrix[1][2] +
+-                  v->ob[2] * mRsp->MP_matrix[2][2] + mRsp->MP_matrix[3][2];
+-        float w = v->ob[0] * mRsp->MP_matrix[0][3] + v->ob[1] * mRsp->MP_matrix[1][3] +
+-                  v->ob[2] * mRsp->MP_matrix[2][3] + mRsp->MP_matrix[3][3];
++        float xyzw[4];
++        OotSimd_TransformPosVec4Inline(mRsp->MP_matrix, static_cast<float>(v->ob[0]), static_cast<float>(v->ob[1]),
++                                       static_cast<float>(v->ob[2]), xyzw);
++        float x = xyzw[0];
++        float y = xyzw[1];
++        float z = xyzw[2];
++        float w = xyzw[3];
+ 
+         float world_pos[3] = { 0.0 };
+         if (mRsp->geometry_mode & G_LIGHTING_POSITIONAL) {
+@@ -1956,7 +1983,6 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
+ 
+         if (comb->usedTextures[i]) {
+             if (mRdp->textures_changed[i]) {
+-                Flush();
+                 ImportTexture(i, tile, false);
+                 if (mRdp->loaded_texture[i].masked) {
+                     ImportTextureMask(SHADER_FIRST_MASK_TEXTURE + i, tile);
+@@ -2285,8 +2311,13 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
  }
  
  void Interpreter::GfxSpGeometryMode(uint32_t clear, uint32_t set) {
+-    mRsp->geometry_mode &= ~clear;
+-    mRsp->geometry_mode |= set;
++    const uint32_t nextMode = (mRsp->geometry_mode & ~clear) | set;
++    if (nextMode == mRsp->geometry_mode) {
++        OotPerf_RecordRdpStateDeduped();
++        return;
++    }
 +    OotPerf_RecordRdpStateChange();
-     mRsp->geometry_mode &= ~clear;
-     mRsp->geometry_mode |= set;
++    mRsp->geometry_mode = nextMode;
  }
-@@ -2465,6 +2468,7 @@ void Interpreter::GfxDpSetScissor(uint32_t mode, uint32_t ulx, uint32_t uly, uin
+ 
+ void Interpreter::GfxSpExtraGeometryMode(uint32_t clear, uint32_t set) {
+@@ -2465,6 +2496,18 @@ void Interpreter::GfxDpSetScissor(uint32_t mode, uint32_t ulx, uint32_t uly, uin
  
  void Interpreter::GfxDpSetTextureImage(uint32_t format, uint32_t size, uint32_t width, const char* texPath,
                                         uint32_t texFlags, RawTexMetadata rawTexMetdata, const void* addr) {
++    const auto& cur = mRdp->texture_to_load;
++    if (cur.addr == (const uint8_t*)addr && cur.siz == (uint8_t)size && cur.width == width &&
++        cur.tex_flags == texFlags && cur.raw_tex_metadata.resource == rawTexMetdata.resource &&
++        cur.raw_tex_metadata.width == rawTexMetdata.width &&
++        cur.raw_tex_metadata.height == rawTexMetdata.height &&
++        cur.raw_tex_metadata.h_byte_scale == rawTexMetdata.h_byte_scale &&
++        cur.raw_tex_metadata.v_pixel_scale == rawTexMetdata.v_pixel_scale &&
++        cur.raw_tex_metadata.type == rawTexMetdata.type) {
++        OotPerf_RecordRdpStateDeduped();
++        return;
++    }
 +    OotPerf_RecordRdpStateChange();
      // fprintf(stderr, "GfxDpSetTextureImage: %s (width=%d; size=0x%X)\n",
      //         rawTexMetdata.resource ? rawTexMetdata.resource->GetInitData()->Path.c_str() : nullptr, width, size);
      mRdp->texture_to_load.addr = (const uint8_t*)addr;
-@@ -2477,6 +2481,7 @@ void Interpreter::GfxDpSetTextureImage(uint32_t format, uint32_t size, uint32_t
- void Interpreter::GfxDpSetTile(uint8_t fmt, uint32_t siz, uint32_t line, uint32_t tmem, uint8_t tile, uint32_t palette,
-                                uint32_t cmt, uint32_t maskt, uint32_t shiftt, uint32_t cms, uint32_t masks,
-                                uint32_t shifts) {
-+    OotPerf_RecordRdpStateChange();
-     // OTRTODO:
-     // SUPPORT_CHECK(tmem == 0 || tmem == 256);
+@@ -2487,34 +2530,67 @@ void Interpreter::GfxDpSetTile(uint8_t fmt, uint32_t siz, uint32_t line, uint32_
+         cmt = G_TX_CLAMP;
+     }
  
-@@ -2756,6 +2761,7 @@ static void GfxDpSetCombineMode(uint32_t rgb, uint32_t alpha) {
+-    mRdp->texture_tile[tile].palette = palette; // palette should set upper 4 bits of color index in 4b mode
+-    mRdp->texture_tile[tile].fmt = fmt;
+-    mRdp->texture_tile[tile].siz = siz;
+-    mRdp->texture_tile[tile].cms = cms;
+-    mRdp->texture_tile[tile].cmt = cmt;
+-    mRdp->texture_tile[tile].masks = masks;
+-    mRdp->texture_tile[tile].maskt = maskt;
+-    mRdp->texture_tile[tile].shifts = shifts;
+-    mRdp->texture_tile[tile].shiftt = shiftt;
+-    mRdp->texture_tile[tile].line_size_bytes = line * 8;
++    auto& dst = mRdp->texture_tile[tile];
++    const uint32_t lineBytes = line * 8;
++    const uint8_t tmemIndex = (uint8_t)(tmem != 0);
++    if (dst.palette == (uint8_t)palette && dst.fmt == fmt && dst.siz == (uint8_t)siz && dst.cms == (uint8_t)cms &&
++        dst.cmt == (uint8_t)cmt && dst.masks == (uint8_t)masks && dst.maskt == (uint8_t)maskt &&
++        dst.shifts == (uint8_t)shifts && dst.shiftt == (uint8_t)shiftt && dst.line_size_bytes == lineBytes &&
++        dst.tmem == (uint16_t)tmem && dst.tmem_index == tmemIndex) {
++        OotPerf_RecordRdpStateDeduped();
++        return;
++    }
+ 
+-    mRdp->texture_tile[tile].tmem = tmem;
++    OotPerf_RecordRdpStateChange();
++
++    dst.palette = palette; // palette should set upper 4 bits of color index in 4b mode
++    dst.fmt = fmt;
++    dst.siz = siz;
++    dst.cms = cms;
++    dst.cmt = cmt;
++    dst.masks = masks;
++    dst.maskt = maskt;
++    dst.shifts = shifts;
++    dst.shiftt = shiftt;
++    dst.line_size_bytes = lineBytes;
++
++    dst.tmem = tmem;
+     // mRdp->texture_tile[tile].tmem_index = tmem / 256; // tmem is the 64-bit word offset, so 256 words means 2 kB
+ 
+-    mRdp->texture_tile[tile].tmem_index =
+-        tmem != 0; // assume one texture is loaded at address 0 and another texture at any other address
++    dst.tmem_index = tmemIndex; // assume one texture is loaded at address 0 and another texture at any other address
+ 
+-    mRdp->textures_changed[0] = true;
+-    mRdp->textures_changed[1] = true;
++    if (tile != G_TX_LOADTILE) {
++        if (tile == mRdp->first_tile_index) {
++            mRdp->textures_changed[0] = true;
++        } else if (tile == mRdp->first_tile_index + 1) {
++            mRdp->textures_changed[1] = true;
++        } else {
++            mRdp->textures_changed[0] = true;
++            mRdp->textures_changed[1] = true;
++        }
++    }
+ }
+ 
+ void Interpreter::GfxDpSetTileSize(uint8_t tile, uint16_t uls, uint16_t ult, uint16_t lrs, uint16_t lrt) {
+-    mRdp->texture_tile[tile].uls = uls;
+-    mRdp->texture_tile[tile].ult = ult;
+-    mRdp->texture_tile[tile].lrs = lrs;
+-    mRdp->texture_tile[tile].lrt = lrt;
+-    mRdp->textures_changed[0] = true;
+-    mRdp->textures_changed[1] = true;
++    auto& dst = mRdp->texture_tile[tile];
++    if (dst.uls == (float)uls && dst.ult == (float)ult && dst.lrs == (float)lrs && dst.lrt == (float)lrt) {
++        OotPerf_RecordRdpStateDeduped();
++        return;
++    }
++    dst.uls = uls;
++    dst.ult = ult;
++    dst.lrs = lrs;
++    dst.lrt = lrt;
++    if (tile != G_TX_LOADTILE) {
++        if (tile == mRdp->first_tile_index) {
++            mRdp->textures_changed[0] = true;
++        } else if (tile == mRdp->first_tile_index + 1) {
++            mRdp->textures_changed[1] = true;
++        } else {
++            mRdp->textures_changed[0] = true;
++            mRdp->textures_changed[1] = true;
++        }
++    }
+ }
+ 
+ void Interpreter::GfxDpLoadTlut(uint8_t tile, uint32_t high_index) {
+@@ -2531,6 +2607,13 @@ void Interpreter::GfxDpLoadTlut(uint8_t tile, uint32_t high_index) {
+ 
+         if (high_index == 255 && paletteByteOffset == 0) {
+             // CI8: full 256-entry palette spanning both halves
++            if (mRdp->palette_dram_addr[0] == src && mRdp->palette_dram_addr[1] == src + 256 &&
++                mRdp->palettes[0] == mRdp->palette_staging[0] && mRdp->palettes[1] == mRdp->palette_staging[1] &&
++                memcmp(mRdp->palette_staging[0], src, 256) == 0 &&
++                memcmp(mRdp->palette_staging[1], src + 256, 256) == 0) {
++                OotPerf_RecordRdpStateDeduped();
++                return;
++            }
+             memcpy(mRdp->palette_staging[0], src, 256);
+             memcpy(mRdp->palette_staging[1], src + 256, 256);
+             mRdp->palettes[0] = mRdp->palette_staging[0];
+@@ -2540,6 +2623,11 @@ void Interpreter::GfxDpLoadTlut(uint8_t tile, uint32_t high_index) {
+         } else if (paletteByteOffset < 256) {
+             // Palettes 0-7 range
+             uint32_t copyLen = (paletteByteOffset + byteCount <= 256) ? byteCount : (256 - paletteByteOffset);
++            if (mRdp->palette_dram_addr[0] == src && mRdp->palettes[0] == mRdp->palette_staging[0] &&
++                memcmp(mRdp->palette_staging[0] + paletteByteOffset, src, copyLen) == 0) {
++                OotPerf_RecordRdpStateDeduped();
++                return;
++            }
+             memcpy(mRdp->palette_staging[0] + paletteByteOffset, src, copyLen);
+             mRdp->palettes[0] = mRdp->palette_staging[0];
+             mRdp->palette_dram_addr[0] = src;
+@@ -2547,15 +2635,26 @@ void Interpreter::GfxDpLoadTlut(uint8_t tile, uint32_t high_index) {
+             // Palettes 8-15 range
+             uint32_t offset = paletteByteOffset - 256;
+             uint32_t copyLen = (offset + byteCount <= 256) ? byteCount : (256 - offset);
++            if (mRdp->palette_dram_addr[1] == src && mRdp->palettes[1] == mRdp->palette_staging[1] &&
++                memcmp(mRdp->palette_staging[1] + offset, src, copyLen) == 0) {
++                OotPerf_RecordRdpStateDeduped();
++                return;
++            }
+             memcpy(mRdp->palette_staging[1] + offset, src, copyLen);
+             mRdp->palettes[1] = mRdp->palette_staging[1];
+             mRdp->palette_dram_addr[1] = src;
+         }
+     } else {
+         // tmem < 256: non-standard location, fall back to direct pointer
++        if (mRdp->palettes[1] == src && mRdp->palette_dram_addr[1] == src) {
++            OotPerf_RecordRdpStateDeduped();
++            return;
++        }
+         mRdp->palettes[1] = src;
+         mRdp->palette_dram_addr[1] = src;
+     }
++    mRdp->textures_changed[0] = true;
++    mRdp->textures_changed[1] = true;
+ }
+ 
+ void Interpreter::GfxDpLoadBlock(uint8_t tile, uint32_t uls, uint32_t ult, uint32_t lrs, uint32_t dxt) {
+@@ -2586,17 +2685,10 @@ void Interpreter::GfxDpLoadBlock(uint8_t tile, uint32_t uls, uint32_t ult, uint3
+         size_bytes *= mRdp->texture_to_load.raw_tex_metadata.h_byte_scale;
+         size_bytes *= mRdp->texture_to_load.raw_tex_metadata.v_pixel_scale;
+     }
+-    mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].orig_size_bytes = orig_size_bytes;
+-    mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].size_bytes = size_bytes;
+-    // Compute actual per-line DRAM stride from SetTextureImage width when available.
+-    // The standard gDPLoadTextureBlock macro sets width=1, but manually-built DL
+-    // commands may set the real pixel width.
+     uint32_t actual_line_bytes = size_bytes;
+     const RawTexMetadata& blkMeta = mRdp->texture_to_load.raw_tex_metadata;
+     bool blkHd = blkMeta.h_byte_scale != 1 || blkMeta.v_pixel_scale != 1;
+     if (mRdp->texture_to_load.width > 1 && blkHd && blkMeta.height > 0 && size_bytes % blkMeta.height == 0) {
+-        // HD-upscaled textures report a sentinel SetTextureImage width, so the per-line stride
+-        // derived from it is bogus. The resource's stored height is authoritative.
+         actual_line_bytes = size_bytes / blkMeta.height;
+     } else if (mRdp->texture_to_load.width > 1) {
+         uint32_t candidate;
+@@ -2621,30 +2713,40 @@ void Interpreter::GfxDpLoadBlock(uint8_t tile, uint32_t uls, uint32_t ult, uint3
+             actual_line_bytes = candidate;
+         }
+     }
+-    mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].line_size_bytes = actual_line_bytes;
+-    mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].full_image_line_size_bytes = actual_line_bytes;
+-    // assert(size_bytes <= 4096 && "bug: too big texture");
+-    mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].tex_flags = mRdp->texture_to_load.tex_flags;
+-    mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].raw_tex_metadata = mRdp->texture_to_load.raw_tex_metadata;
+-    mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].addr = mRdp->texture_to_load.addr;
+-    // fprintf(stderr, "GfxDpLoadBlock: line_size = 0x%x; orig = 0x%x; bpp=%d; lrs=%d\n", size_bytes,
+-    // orig_size_bytes,
+-    //         mRdp->texture_to_load.siz, lrs);
+-
+     const std::string_view texPath =
+         mRdp->texture_to_load.raw_tex_metadata.resource != nullptr
+             ? GetBaseTexturePath(mRdp->texture_to_load.raw_tex_metadata.resource->GetInitData()->Path)
+             : std::string_view{};
+     auto maskedTextureIter = mMaskedTextures.find(texPath);
+-    if (maskedTextureIter != mMaskedTextures.end()) {
+-        mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].masked = true;
+-        mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].blended =
+-            maskedTextureIter->second.replacementData != nullptr;
+-    } else {
+-        mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].masked = false;
+-        mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].blended = false;
++    const bool isMasked = maskedTextureIter != mMaskedTextures.end();
++    const bool isBlended = isMasked && maskedTextureIter->second.replacementData != nullptr;
++
++    auto& dstLoaded = mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index];
++    if (dstLoaded.addr == mRdp->texture_to_load.addr && dstLoaded.orig_size_bytes == orig_size_bytes &&
++        dstLoaded.size_bytes == size_bytes && dstLoaded.line_size_bytes == actual_line_bytes &&
++        dstLoaded.full_image_line_size_bytes == actual_line_bytes &&
++        dstLoaded.tex_flags == mRdp->texture_to_load.tex_flags &&
++        dstLoaded.raw_tex_metadata.resource == mRdp->texture_to_load.raw_tex_metadata.resource &&
++        dstLoaded.masked == isMasked && dstLoaded.blended == isBlended) {
++        OotPerf_RecordRdpStateDeduped();
++        return;
+     }
+ 
++    dstLoaded.orig_size_bytes = orig_size_bytes;
++    dstLoaded.size_bytes = size_bytes;
++    dstLoaded.line_size_bytes = actual_line_bytes;
++    dstLoaded.full_image_line_size_bytes = actual_line_bytes;
++    // assert(size_bytes <= 4096 && "bug: too big texture");
++    dstLoaded.tex_flags = mRdp->texture_to_load.tex_flags;
++    dstLoaded.raw_tex_metadata = mRdp->texture_to_load.raw_tex_metadata;
++    dstLoaded.addr = mRdp->texture_to_load.addr;
++    // fprintf(stderr, "GfxDpLoadBlock: line_size = 0x%x; orig = 0x%x; bpp=%d; lrs=%d\n", size_bytes,
++    // orig_size_bytes,
++    //         mRdp->texture_to_load.siz, lrs);
++
++    dstLoaded.masked = isMasked;
++    dstLoaded.blended = isBlended;
++
+     mRdp->textures_changed[mRdp->texture_tile[tile].tmem_index] = true;
+ }
+ 
+@@ -2756,7 +2858,13 @@ static void GfxDpSetCombineMode(uint32_t rgb, uint32_t alpha) {
  }*/
  
  void Interpreter::GfxDpSetCombineMode(uint32_t rgb, uint32_t alpha, uint32_t rgb_cyc2, uint32_t alpha_cyc2) {
+-    mRdp->combine_mode = rgb | (alpha << 16) | ((uint64_t)rgb_cyc2 << 28) | ((uint64_t)alpha_cyc2 << 44);
++    const uint64_t nextMode = rgb | (alpha << 16) | ((uint64_t)rgb_cyc2 << 28) | ((uint64_t)alpha_cyc2 << 44);
++    if (nextMode == mRdp->combine_mode) {
++        OotPerf_RecordRdpStateDeduped();
++        return;
++    }
 +    OotPerf_RecordRdpStateChange();
-     mRdp->combine_mode = rgb | (alpha << 16) | ((uint64_t)rgb_cyc2 << 28) | ((uint64_t)alpha_cyc2 << 44);
++    mRdp->combine_mode = nextMode;
  }
  
-@@ -3099,6 +3105,7 @@ void Interpreter::GfxSpSetOtherMode(uint32_t shift, uint32_t num_bits, uint64_t
+ static inline uint32_t color_comb(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+@@ -3092,13 +3200,22 @@ void Interpreter::GfxDpSetColorImage(uint32_t format, uint32_t size, uint32_t wi
+ 
+ void Interpreter::GfxSpSetOtherMode(uint32_t shift, uint32_t num_bits, uint64_t mode) {
+     uint64_t mask = (((uint64_t)1 << num_bits) - 1) << shift;
+-    uint64_t om = mRdp->other_mode_l | ((uint64_t)mRdp->other_mode_h << 32);
+-    om = (om & ~mask) | mode;
++    uint64_t prevOm = mRdp->other_mode_l | ((uint64_t)mRdp->other_mode_h << 32);
++    uint64_t om = (prevOm & ~mask) | mode;
++    if (om == prevOm) {
++        OotPerf_RecordRdpStateDeduped();
++        return;
++    }
+     mRdp->other_mode_l = (uint32_t)om;
+     mRdp->other_mode_h = (uint32_t)(om >> 32);
  }
  
  void Interpreter::GfxDpSetOtherMode(uint32_t h, uint32_t l) {
++    if (mRdp->other_mode_h == h && mRdp->other_mode_l == l) {
++        OotPerf_RecordRdpStateDeduped();
++        return;
++    }
 +    OotPerf_RecordRdpStateChange();
      mRdp->other_mode_h = h;
      mRdp->other_mode_l = l;
  }
 diff --git a/src/ship/Context.cpp b/src/ship/Context.cpp
-index 28a211f..ce5f76e 100644
+index 28a211f..3138e04 100644
 --- a/src/ship/Context.cpp
 +++ b/src/ship/Context.cpp
-@@ -518,6 +518,10 @@ std::string Context::GetAppBundlePath() {
+@@ -42,6 +42,9 @@ void Context::DestroyInstance() {
+ 
+ Context::~Context() {
+     SPDLOG_TRACE("destruct context");
++    if (mResourceManager != nullptr) {
++        mResourceManager->ShutdownThreadPool();
++    }
+     // A context is built in stages, so an early exit can destroy one before every Init* has run.
+     if (mWindow != nullptr) {
+         mWindow->SaveWindowToConfig();
+@@ -518,6 +521,10 @@ std::string Context::GetAppBundlePath() {
  #endif
  
  #ifdef _WIN32
@@ -327,7 +1214,7 @@ index 28a211f..ce5f76e 100644
      std::wstring progpath(MAX_PATH, '\0');
  
      int len = GetModuleFileNameW(NULL, &progpath[0], progpath.size());
-@@ -571,6 +575,12 @@ std::string Context::GetAppDirectoryPath(const std::string& appName) {
+@@ -571,6 +578,12 @@ std::string Context::GetAppDirectoryPath(const std::string& appName) {
      }
  #endif
  
@@ -340,3 +1227,24 @@ index 28a211f..ce5f76e 100644
  #if defined(__linux__)
      char* fpath = std::getenv("SHIP_HOME");
      if (fpath != NULL) {
+diff --git a/src/ship/resource/ResourceManager.cpp b/src/ship/resource/ResourceManager.cpp
+index c62ee72..bf77112 100644
+--- a/src/ship/resource/ResourceManager.cpp
++++ b/src/ship/resource/ResourceManager.cpp
+@@ -66,7 +66,16 @@ void ResourceManager::Init(const std::vector<std::string>& archivePaths,
+     }
+ }
+ 
++void ResourceManager::ShutdownThreadPool() {
++    if (mThreadPool) {
++        mThreadPool->purge();
++        mThreadPool->wait();
++    }
++}
++
+ ResourceManager::~ResourceManager() {
++    ShutdownThreadPool();
++    mThreadPool.reset();
+     SPDLOG_INFO("destruct ResourceManager");
+ }
+ 

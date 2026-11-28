@@ -25,6 +25,10 @@ add_library(oot_reimagined_core STATIC
     src/core/HardwareProfiles.h
     src/cli/ModTestArgs.cpp
     src/cli/ModTestArgs.h
+    src/gpu/ShaderDiskCache.cpp
+    src/gpu/ShaderDiskCache.h
+    src/sim/SimdMath.cpp
+    src/sim/SimdMath.h
     src/testing/PerfMetrics.cpp
     src/testing/PerfMetrics.h
 )
@@ -84,6 +88,10 @@ if(OOT_BUILD_ENGINE)
     # Compile full engine harness & PNG capture directly into the real soh.exe binary
     if(TARGET soh)
         target_sources(soh PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/sim/SpatialHashCollision.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/sim/SpatialHashCollision.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/streaming/RoomPrefetch.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/streaming/RoomPrefetch.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/testing/ModTestHarness.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/testing/ModTestHarness.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/testing/PngCapture.cpp

@@ -23,7 +23,10 @@ PerfMetricsCollector& PerfMetricsCollector::Instance() noexcept {
 void PerfMetricsCollector::BeginFrame() noexcept {
     mCurrDrawCalls = 0;
     mCurrRdpStateChanges = 0;
+    mCurrRdpStateDeduped = 0;
     mCurrGpuStateBinds = 0;
+    mCurrRingNoOverwriteDraws = 0;
+    mCurrRingDiscardWraps = 0;
 }
 
 void PerfMetricsCollector::EndFrame(double totalFrameMs, double cpuSimMs, double gpuSubmitMs) noexcept {
@@ -32,7 +35,10 @@ void PerfMetricsCollector::EndFrame(double totalFrameMs, double cpuSimMs, double
     mLastFrame.gpuSubmitMs = gpuSubmitMs;
     mLastFrame.drawCalls = mCurrDrawCalls;
     mLastFrame.rdpStateChanges = mCurrRdpStateChanges;
+    mLastFrame.rdpStateDeduped = mCurrRdpStateDeduped;
     mLastFrame.gpuStateBinds = mCurrGpuStateBinds;
+    mLastFrame.ringBufferNoOverwriteDraws = mCurrRingNoOverwriteDraws;
+    mLastFrame.ringBufferDiscardWraps = mCurrRingDiscardWraps;
 }
 
 void PerfMetricsCollector::RecordDrawCall() noexcept {
@@ -43,12 +49,55 @@ void PerfMetricsCollector::RecordRdpStateChange() noexcept {
     ++mCurrRdpStateChanges;
 }
 
+void PerfMetricsCollector::RecordRdpStateDeduped() noexcept {
+    ++mCurrRdpStateDeduped;
+    ++mTotalRdpStateDeduped;
+}
+
 void PerfMetricsCollector::RecordGpuStateBind() noexcept {
     ++mCurrGpuStateBinds;
 }
 
+void PerfMetricsCollector::RecordShaderCacheHit() noexcept {
+    ++mTotalShaderCacheHits;
+}
+
+void PerfMetricsCollector::RecordShaderSyncCompile() noexcept {
+    ++mTotalShaderSyncCompiles;
+}
+
+void PerfMetricsCollector::RecordRingBufferDraw(bool didDiscardWrap) noexcept {
+    if (didDiscardWrap) {
+        ++mCurrRingDiscardWraps;
+        ++mTotalRingDiscardWraps;
+    } else {
+        ++mCurrRingNoOverwriteDraws;
+        ++mTotalRingNoOverwriteDraws;
+    }
+}
+
 FramePerfSample PerfMetricsCollector::LastFrame() const noexcept {
     return mLastFrame;
+}
+
+uint64_t PerfMetricsCollector::TotalShaderCacheHits() const noexcept {
+    return mTotalShaderCacheHits;
+}
+
+uint64_t PerfMetricsCollector::TotalShaderSyncCompiles() const noexcept {
+    return mTotalShaderSyncCompiles;
+}
+
+uint64_t PerfMetricsCollector::TotalRdpStateDeduped() const noexcept {
+    return mTotalRdpStateDeduped;
+}
+
+uint64_t PerfMetricsCollector::TotalRingNoOverwriteDraws() const noexcept {
+    return mTotalRingNoOverwriteDraws;
+}
+
+uint64_t PerfMetricsCollector::TotalRingDiscardWraps() const noexcept {
+    return mTotalRingDiscardWraps;
 }
 
 uint64_t PerfMetricsCollector::QueryProcessPrivateBytes() noexcept {
@@ -84,7 +133,10 @@ SceneBenchResult PerfMetricsCollector::Summarize(const std::string& slug, int32_
     double sumGpu = 0.0;
     double sumDraws = 0.0;
     double sumRdp = 0.0;
+    double sumRdpDeduped = 0.0;
     double sumBinds = 0.0;
+    double sumRingNoOverwrite = 0.0;
+    double sumRingDiscard = 0.0;
 
     for (const auto& s : samples) {
         sortedFrameMs.push_back(s.totalFrameMs);
@@ -93,7 +145,10 @@ SceneBenchResult PerfMetricsCollector::Summarize(const std::string& slug, int32_
         sumGpu += s.gpuSubmitMs;
         sumDraws += static_cast<double>(s.drawCalls);
         sumRdp += static_cast<double>(s.rdpStateChanges);
+        sumRdpDeduped += static_cast<double>(s.rdpStateDeduped);
         sumBinds += static_cast<double>(s.gpuStateBinds);
+        sumRingNoOverwrite += static_cast<double>(s.ringBufferNoOverwriteDraws);
+        sumRingDiscard += static_cast<double>(s.ringBufferDiscardWraps);
     }
 
     std::sort(sortedFrameMs.begin(), sortedFrameMs.end());
@@ -107,7 +162,10 @@ SceneBenchResult PerfMetricsCollector::Summarize(const std::string& slug, int32_
     res.avgGpuSubmitMs = sumGpu * invN;
     res.avgDrawCalls = sumDraws * invN;
     res.avgRdpStateChanges = sumRdp * invN;
+    res.avgRdpStateDeduped = sumRdpDeduped * invN;
     res.avgGpuStateBinds = sumBinds * invN;
+    res.avgRingNoOverwriteDraws = sumRingNoOverwrite * invN;
+    res.avgRingDiscardWraps = sumRingDiscard * invN;
     return res;
 }
 
@@ -139,8 +197,24 @@ void OotPerf_RecordRdpStateChange(void) {
     oot::testing::PerfMetricsCollector::Instance().RecordRdpStateChange();
 }
 
+void OotPerf_RecordRdpStateDeduped(void) {
+    oot::testing::PerfMetricsCollector::Instance().RecordRdpStateDeduped();
+}
+
 void OotPerf_RecordGpuStateBind(void) {
     oot::testing::PerfMetricsCollector::Instance().RecordGpuStateBind();
+}
+
+void OotPerf_RecordShaderCacheHit(void) {
+    oot::testing::PerfMetricsCollector::Instance().RecordShaderCacheHit();
+}
+
+void OotPerf_RecordShaderSyncCompile(void) {
+    oot::testing::PerfMetricsCollector::Instance().RecordShaderSyncCompile();
+}
+
+void OotPerf_RecordRingBufferDraw(int didDiscardWrap) {
+    oot::testing::PerfMetricsCollector::Instance().RecordRingBufferDraw(didDiscardWrap != 0);
 }
 
 } // extern "C"

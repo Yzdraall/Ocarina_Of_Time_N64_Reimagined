@@ -107,11 +107,55 @@
     },
     "M2": {
       "name": "Optimisations Moteur, CPU & Pipeline F3DEX2 (--mod-test=m2)",
-      "status": "IN_PROGRESS"
+      "status": "VALIDATED",
+      "profile_tested": "Profile_Perf",
+      "frames_per_scene": 300,
+      "r_update_rate_20hz_invariant": true,
+      "simd_avx2_enabled": true,
+      "simd_bit_exact_parity": true,
+      "spatial_hash_collision_parity": true,
+      "shader_cache": {
+        "disk_file_exists": true,
+        "disk_file_bytes": 176472,
+        "cached_entries": 66,
+        "warm_memory_hits": 54,
+        "warm_sync_compiles": 0,
+        "loaded_from_disk": true
+      },
+      "ring_buffer": {
+        "no_overwrite_draws": 362361,
+        "discard_wraps": 130
+      },
+      "rdp_deduplication": {
+        "total_deduped_commands": 2265324
+      },
+      "room_prefetch": {
+        "prefetched_rooms": 17,
+        "prefetched_assets": 484
+      },
+      "kaleidoscope_1frame_pause": {
+        "open_frames": 1,
+        "capture_valid": true
+      },
+      "scenes": [
+        { "slug": "kokiri_forest", "avg_frame_ms": 27.611, "p99_frame_ms": 182.562, "cpu_sim_ms": 2.630, "gpu_submit_ms": 14.434, "draw_calls": 183.1, "rdp_state_changes": 1588.8, "rdp_state_deduped": 1036.1, "gpu_state_binds": 380.1, "heap_bytes_delta": -12455936, "capture_valid": true },
+        { "slug": "hyrule_field", "avg_frame_ms": 27.095, "p99_frame_ms": 220.248, "cpu_sim_ms": 2.266, "gpu_submit_ms": 13.704, "draw_calls": 147.1, "rdp_state_changes": 1382.0, "rdp_state_deduped": 979.5, "gpu_state_binds": 344.3, "heap_bytes_delta": -5066752, "capture_valid": true },
+        { "slug": "market_day", "avg_frame_ms": 21.101, "p99_frame_ms": 145.696, "cpu_sim_ms": 2.335, "gpu_submit_ms": 11.371, "draw_calls": 176.6, "rdp_state_changes": 1369.5, "rdp_state_deduped": 1576.2, "gpu_state_binds": 317.6, "heap_bytes_delta": -5656576, "capture_valid": true },
+        { "slug": "fire_temple", "avg_frame_ms": 16.297, "p99_frame_ms": 110.738, "cpu_sim_ms": 2.080, "gpu_submit_ms": 8.235, "draw_calls": 136.9, "rdp_state_changes": 1068.3, "rdp_state_deduped": 751.2, "gpu_state_binds": 253.8, "heap_bytes_delta": 266240, "capture_valid": true },
+        { "slug": "water_temple", "avg_frame_ms": 20.602, "p99_frame_ms": 124.960, "cpu_sim_ms": 2.934, "gpu_submit_ms": 10.548, "draw_calls": 172.2, "rdp_state_changes": 1224.5, "rdp_state_deduped": 988.7, "gpu_state_binds": 389.7, "heap_bytes_delta": -3719168, "capture_valid": true },
+        { "slug": "ganons_castle", "avg_frame_ms": 14.192, "p99_frame_ms": 117.255, "cpu_sim_ms": 1.892, "gpu_submit_ms": 7.557, "draw_calls": 122.5, "rdp_state_changes": 750.6, "rdp_state_deduped": 414.6, "gpu_state_binds": 220.6, "heap_bytes_delta": 49152, "capture_valid": true }
+      ],
+      "room_cycle_leak_test": {
+        "rooms_tested": 20,
+        "warmup_private_bytes": 811126784,
+        "end_private_bytes": 807305216,
+        "delta_bytes": -3821568,
+        "passed": true
+      }
     },
     "M3": {
       "name": "Interpolation Haute Fréquence & Widescreen Géométrique (--mod-test=m3)",
-      "status": "PENDING"
+      "status": "IN_PROGRESS"
     },
     "M4": {
       "name": "Refonte Graphique Bas Niveau (--mod-test=m4)",
