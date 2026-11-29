@@ -39,14 +39,14 @@
   },
   "profiles": {
     "Profile_Perf": {
-      "target_fps": 120,
+      "target_fps": 60,
       "framebuffer": "RGBA16F + D32_FLOAT Reversed-Z (target M4)",
-      "msaa": "Off",
-      "alpha_to_coverage": false,
+      "msaa": "4x",
+      "alpha_to_coverage": true,
       "gtao": false,
-      "anisotropic_max": 4,
+      "anisotropic_max": 16,
       "max_dynamic_point_lights": 8,
-      "shadow_map_resolution": 512,
+      "shadow_map_resolution": 1024,
       "tonemap": "AgX (pre-HUD, target M4)"
     },
     "Profile_Ultra": {

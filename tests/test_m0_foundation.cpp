@@ -22,7 +22,9 @@ bool TestHardwareProfiles() {
     }
 
     const HardwareProfileConfig perf = GetActiveProfileConfig();
-    if (std::strcmp(perf.name, "Profile_Perf") != 0 || perf.enableGtao || perf.aaMode != AntiAliasingMode::Off) {
+    if (std::strcmp(perf.name, "Profile_Perf") != 0 || perf.enableGtao || perf.aaMode != AntiAliasingMode::MSAA4x ||
+        !perf.enableAlphaToCoverage || perf.anisotropicMaxSamples != 16 || perf.shadowMapResolution != 1024 ||
+        perf.targetFps != 60) {
         std::fprintf(stderr, "[M0] Profile_Perf invariants failed\n");
         return false;
     }

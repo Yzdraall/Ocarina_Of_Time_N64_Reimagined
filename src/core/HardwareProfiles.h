@@ -38,15 +38,15 @@ struct RenderPassToggles {
 struct HardwareProfileConfig {
     HardwareProfileId id = HardwareProfileId::Perf;
     const char* name = "Profile_Perf";
-    uint32_t targetFps = 120;
+    uint32_t targetFps = 60;
     uint32_t maxDynamicPointLights = 8;
-    uint32_t shadowMapResolution = 512;
+    uint32_t shadowMapResolution = 1024;
     uint32_t shadowCascadeCount = 1;
-    uint32_t anisotropicMaxSamples = 4;
-    AntiAliasingMode aaMode = AntiAliasingMode::Off;
+    uint32_t anisotropicMaxSamples = 16;
+    AntiAliasingMode aaMode = AntiAliasingMode::MSAA4x;
     TonemapOperator tonemap = TonemapOperator::AgX;
     bool enableGtao = false;
-    bool enableAlphaToCoverage = false;
+    bool enableAlphaToCoverage = true;
     bool enableShadowPcf = false;
     bool enableHdrSceneTarget = true;
     bool enableReversedZ = true;

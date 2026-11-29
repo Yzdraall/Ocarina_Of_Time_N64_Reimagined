@@ -47,5 +47,5 @@ powershell -ExecutionPolicy Bypass -File .\scripts\verify_git_hygiene.ps1
 - `--mod-test=<m1|m2|m3|m4|m5|all> --headless-bench --capture-dir=captures/m1` : Suite de tests déterministes dans le vrai moteur `soh.exe`, métriques GPU/CPU et captures PNG.
 
 ## Profils Matériels
-- **`Profile_Perf`** : Cible iGPU / 120+ FPS (anisotrope 4x, MSAA Off, GTAO Off).
+- **`Profile_Perf`** : Cible iGPU / ≥ 60 FPS stables, < 16,6 ms/frame (anisotrope 16x, MSAA 4x + Alpha-to-Coverage, ombres 1024, GTAO Off).
 - **`Profile_Ultra`** : Cible GPU dédié (MSAA 8x + Alpha-to-Coverage, GTAO pré-HUD, ombres 2048x2048 PCF, anisotrope 16x).
