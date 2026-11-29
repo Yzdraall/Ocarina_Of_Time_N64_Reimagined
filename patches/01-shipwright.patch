@@ -1,5 +1,5 @@
 diff --git a/CMake/automate-vcpkg.cmake b/CMake/automate-vcpkg.cmake
-index 238b9ddc..03484bbc 100644
+index 238b9ddcd..03484bbcb 100644
 --- a/CMake/automate-vcpkg.cmake
 +++ b/CMake/automate-vcpkg.cmake
 @@ -90,7 +90,7 @@ macro(vcpkg_bootstrap)
@@ -64,7 +64,7 @@ index 238b9ddc..03484bbc 100644
      
  # MIT License
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index eb3c3875..255bd292 100644
+index eb3c38752..255bd292a 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -44,7 +44,7 @@ set(PROJECT_TEAM "github.com/harbourmasters" CACHE STRING "" FORCE)
@@ -211,7 +211,7 @@ index eb3c3875..255bd292 100644
 +set(CPACK_PROJECT_CONFIG_FILE ${CMAKE_CURRENT_SOURCE_DIR}/CMake/Packaging-2.cmake)
  include(CMake/Packaging.cmake)
 diff --git a/soh/CMakeLists.txt b/soh/CMakeLists.txt
-index f356d214..7cd6cce4 100644
+index f356d2148..7cd6cce43 100644
 --- a/soh/CMakeLists.txt
 +++ b/soh/CMakeLists.txt
 @@ -111,8 +111,8 @@ set(PROJECT_NAME soh)
@@ -366,7 +366,7 @@ index f356d214..7cd6cce4 100644
      if (NOT TARGET pathconf)
          add_library(pathconf OBJECT platform/pathconf.c)
 diff --git a/soh/assets/tools/torch-cli/main.cpp b/soh/assets/tools/torch-cli/main.cpp
-index bc2a3d14..ff266538 100644
+index bc2a3d141..ff2665389 100644
 --- a/soh/assets/tools/torch-cli/main.cpp
 +++ b/soh/assets/tools/torch-cli/main.cpp
 @@ -8,6 +8,7 @@
@@ -404,7 +404,7 @@ index bc2a3d14..ff266538 100644
              fprintf(stderr, "failed to extract %s\n", rom.c_str());
              return 1;
 diff --git a/soh/soh/OTRGlobals.cpp b/soh/soh/OTRGlobals.cpp
-index 67bd1777..a3c641b9 100644
+index 67bd1777d..a3c641b9f 100644
 --- a/soh/soh/OTRGlobals.cpp
 +++ b/soh/soh/OTRGlobals.cpp
 @@ -43,6 +43,8 @@
@@ -437,7 +437,7 @@ index 67bd1777..a3c641b9 100644
  
  extern "C" void SaveManager_ThreadPoolWait() {
 diff --git a/soh/soh/frame_interpolation.cpp b/soh/soh/frame_interpolation.cpp
-index b519830d..31143c94 100644
+index b519830d7..31143c94b 100644
 --- a/soh/soh/frame_interpolation.cpp
 +++ b/soh/soh/frame_interpolation.cpp
 @@ -1,3 +1,4 @@
@@ -776,7 +776,7 @@ index b519830d..31143c94 100644
      return (int)camera_epoch;
  }
 diff --git a/soh/soh/frame_interpolation.h b/soh/soh/frame_interpolation.h
-index 64c7197c..af0562e6 100644
+index 64c7197cd..af0562e6c 100644
 --- a/soh/soh/frame_interpolation.h
 +++ b/soh/soh/frame_interpolation.h
 @@ -12,6 +12,34 @@ extern "C" {
@@ -815,7 +815,7 @@ index 64c7197c..af0562e6 100644
  
  void FrameInterpolation_StopRecord(void);
 diff --git a/soh/src/code/graph.c b/soh/src/code/graph.c
-index 4190955a..decd815d 100644
+index 4190955a9..decd815d7 100644
 --- a/soh/src/code/graph.c
 +++ b/soh/src/code/graph.c
 @@ -10,6 +10,8 @@
@@ -893,7 +893,7 @@ index 4190955a..decd815d 100644
      }
  }
 diff --git a/soh/src/code/main.c b/soh/src/code/main.c
-index 4e68d5da..a505cc91 100644
+index 4e68d5da1..a505cc913 100644
 --- a/soh/src/code/main.c
 +++ b/soh/src/code/main.c
 @@ -10,6 +10,7 @@
@@ -962,7 +962,7 @@ index 4e68d5da..a505cc91 100644
  
  void Main(void* arg) {
 diff --git a/soh/src/code/title_setup.c b/soh/src/code/title_setup.c
-index 1e709dc1..acda52c5 100644
+index 1e709dc12..acda52c54 100644
 --- a/soh/src/code/title_setup.c
 +++ b/soh/src/code/title_setup.c
 @@ -1,6 +1,13 @@
@@ -980,7 +980,7 @@ index 1e709dc1..acda52c5 100644
      SaveContext_Init();
      gameState->running = false;
 diff --git a/soh/src/code/z_actor.c b/soh/src/code/z_actor.c
-index 77c5abce..0fc18d7d 100644
+index 77c5abce3..0fc18d7d9 100644
 --- a/soh/src/code/z_actor.c
 +++ b/soh/src/code/z_actor.c
 @@ -1240,6 +1240,7 @@ void Actor_SetObjectDependency(PlayState* play, Actor* actor) {
@@ -1121,7 +1121,7 @@ index 77c5abce..0fc18d7d 100644
          }
      }
 diff --git a/soh/src/code/z_kaleido_scope_call.c b/soh/src/code/z_kaleido_scope_call.c
-index b685fa0a..63e8f297 100644
+index b685fa0ae..63e8f297b 100644
 --- a/soh/src/code/z_kaleido_scope_call.c
 +++ b/soh/src/code/z_kaleido_scope_call.c
 @@ -68,41 +68,29 @@ void KaleidoScopeCall_Update(PlayState* play) {
@@ -1200,10 +1200,17 @@ index b685fa0a..63e8f297 100644
                  sKaleidoScopeDrawFunc(play);
              }
 diff --git a/soh/src/code/z_play.c b/soh/src/code/z_play.c
-index 729edd0e..409e2721 100644
+index 729edd0e2..c53e327f1 100644
 --- a/soh/src/code/z_play.c
 +++ b/soh/src/code/z_play.c
-@@ -13,6 +13,8 @@
+@@ -1,5 +1,6 @@
+ #include "global.h"
+ #include "vt.h"
++#include "gpu/M4Gbi.h"
+ 
+ #include <string.h>
+ 
+@@ -13,6 +14,8 @@
  #include "soh/ResourceManagerHelpers.h"
  #include "soh/SaveManager.h"
  #include "soh/framebuffer_effects.h"
@@ -1212,7 +1219,7 @@ index 729edd0e..409e2721 100644
  
  #include <time.h>
  #include <assert.h>
-@@ -198,6 +200,7 @@ void Play_Destroy(GameState* thisx) {
+@@ -198,6 +201,7 @@ void Play_Destroy(GameState* thisx) {
      PlayState* play = (PlayState*)thisx;
      Player* player = GET_PLAYER(play);
  
@@ -1220,7 +1227,7 @@ index 729edd0e..409e2721 100644
      GameInteractor_ExecuteOnPlayDestroy();
  
      play->state.gfxCtx->callback = NULL;
-@@ -637,6 +640,8 @@ void Play_Init(GameState* thisx) {
+@@ -637,6 +641,8 @@ void Play_Init(GameState* thisx) {
      gSaveContext.ship.stats.roomNum = gPlayState->roomCtx.curRoom.num;
      // #endregion
  
@@ -1229,7 +1236,7 @@ index 729edd0e..409e2721 100644
  #if 0
      if (R_USE_DEBUG_CUTSCENE) {
          static u64 sDebugCutsceneScriptBuf[0xA00];
-@@ -1286,7 +1291,34 @@ skip:
+@@ -1286,7 +1292,34 @@ skip:
  
  void Play_DrawOverlayElements(PlayState* play) {
      if ((play->pauseCtx.state != 0) || (play->pauseCtx.debugState != 0)) {
@@ -1264,7 +1271,7 @@ index 729edd0e..409e2721 100644
      }
  
      if (gSaveContext.gameMode == GAMEMODE_NORMAL) {
-@@ -1305,27 +1337,16 @@ void Play_Draw(PlayState* play) {
+@@ -1305,27 +1338,16 @@ void Play_Draw(PlayState* play) {
      Lights* sp228;
      Vec3f sp21C;
  
@@ -1300,7 +1307,18 @@ index 729edd0e..409e2721 100644
      gSegments[4] = VIRTUAL_TO_PHYSICAL(play->objectCtx.status[play->objectCtx.mainKeepIndex].segment);
      gSegments[5] = VIRTUAL_TO_PHYSICAL(play->objectCtx.status[play->objectCtx.subKeepIndex].segment);
      gSegments[2] = VIRTUAL_TO_PHYSICAL(play->sceneSegment);
-@@ -1428,29 +1449,11 @@ void Play_Draw(PlayState* play) {
+@@ -1348,6 +1370,10 @@ void Play_Draw(PlayState* play) {
+ 
+     Gfx_SetupFrame(gfxCtx, 0, 0, 0);
+ 
++    // M4: everything before this point of the frame (WORK, POLY_OPA, POLY_XLU) is the 3D world; OVERLAY (fades,
++    // HUD, KaleidoScope, text) is drawn after the HDR post-process, into the untouched 8-bit framebuffer.
++    gSPM4PreHud(OVERLAY_DISP++);
++
+     if ((HREG(80) != 10) || (HREG(82) != 0)) {
+         GameInteractor_ExecuteOnPlayDrawBegin();
+ 
+@@ -1428,29 +1454,11 @@ void Play_Draw(PlayState* play) {
  
          PreRender_SetValues(&play->pauseBgPreRender, SCREEN_WIDTH, SCREEN_HEIGHT, gfxCtx->curFrameBuffer, gZBuffer);
  
@@ -1332,7 +1350,7 @@ index 729edd0e..409e2721 100644
  
          if ((HREG(80) != 10) || (HREG(83) != 0)) {
              if (play->skyboxId && (play->skyboxId != SKYBOX_UNSET_1D) && !play->envCtx.skyboxDisabled) {
-@@ -1560,36 +1563,14 @@ void Play_Draw(PlayState* play) {
+@@ -1560,36 +1568,14 @@ void Play_Draw(PlayState* play) {
              DebugDisplay_DrawObjects(play);
          }
  
@@ -1371,7 +1389,7 @@ index 729edd0e..409e2721 100644
              OVERLAY_DISP = gfxP;
              play->unk_121C7 = 2;
              SREG(33) |= 1;
-@@ -1679,6 +1660,7 @@ void Play_Main(GameState* thisx) {
+@@ -1679,6 +1665,7 @@ void Play_Main(GameState* thisx) {
  
      if ((HREG(80) != 10) || (HREG(81) != 0)) {
          Play_Update(play);
@@ -1380,7 +1398,7 @@ index 729edd0e..409e2721 100644
  
      PLAY_LOG(4583);
 diff --git a/soh/src/code/z_scene_table.c b/soh/src/code/z_scene_table.c
-index b48e5935..ee3d9e6e 100644
+index b48e59354..ee3d9e6e1 100644
 --- a/soh/src/code/z_scene_table.c
 +++ b/soh/src/code/z_scene_table.c
 @@ -825,21 +825,17 @@ void func_8009CC00(PlayState* play) {
@@ -1426,7 +1444,7 @@ index b48e5935..ee3d9e6e 100644
      gDPPipeSync(POLY_OPA_DISP++);
      gDPSetEnvColor(POLY_OPA_DISP++, 128, 128, 128, 128);
 diff --git a/soh/src/code/z_view.c b/soh/src/code/z_view.c
-index 2057ea7e..19463fe7 100644
+index 2057ea7e4..19463fe70 100644
 --- a/soh/src/code/z_view.c
 +++ b/soh/src/code/z_view.c
 @@ -7,6 +7,27 @@
@@ -1559,7 +1577,7 @@ index 2057ea7e..19463fe7 100644
          s32 i;
          MtxF mf;
 diff --git a/soh/src/overlays/misc/ovl_kaleido_scope/z_kaleido_scope_PAL.c b/soh/src/overlays/misc/ovl_kaleido_scope/z_kaleido_scope_PAL.c
-index 5ccfb91a..559230a8 100644
+index 5ccfb91ae..559230a86 100644
 --- a/soh/src/overlays/misc/ovl_kaleido_scope/z_kaleido_scope_PAL.c
 +++ b/soh/src/overlays/misc/ovl_kaleido_scope/z_kaleido_scope_PAL.c
 @@ -3830,6 +3830,8 @@ void KaleidoScope_UpdateDungeonMap(PlayState* play) {

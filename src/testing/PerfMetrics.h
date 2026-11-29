@@ -15,6 +15,12 @@ struct FramePerfSample {
     uint64_t drawCalls = 0;
     uint64_t rdpStateChanges = 0;
     uint64_t gpuStateBinds = 0;
+    // GPU timeline (D3D11 timestamp queries, resolved a few frames late; gpuValid=false while none is available)
+    bool gpuValid = false;
+    double gpuMs = 0.0;
+    double gpuScene3dMs = 0.0;
+    double gpuPostMs = 0.0;
+    double gpuHudMs = 0.0;
 };
 
 struct SceneBenchResult {
@@ -28,6 +34,12 @@ struct SceneBenchResult {
     double avgDrawCalls = 0.0;
     double avgRdpStateChanges = 0.0;
     double avgGpuStateBinds = 0.0;
+    uint32_t gpuValidFrames = 0;
+    double avgGpuMs = 0.0;
+    double p99GpuMs = 0.0;
+    double avgGpuScene3dMs = 0.0;
+    double avgGpuPostMs = 0.0;
+    double avgGpuHudMs = 0.0;
     int64_t heapBytesDelta = 0;
     std::string capturePath;
     bool captureValid = false;

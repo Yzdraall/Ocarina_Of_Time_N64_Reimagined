@@ -1,5 +1,7 @@
 #include "testing/PerfMetrics.h"
 
+#include "gpu/GpuTimers.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -33,6 +35,12 @@ void PerfMetricsCollector::EndFrame(double totalFrameMs, double cpuSimMs, double
     mLastFrame.drawCalls = mCurrDrawCalls;
     mLastFrame.rdpStateChanges = mCurrRdpStateChanges;
     mLastFrame.gpuStateBinds = mCurrGpuStateBinds;
+    const oot::gpu::GpuFrameTimings gpu = oot::gpu::GpuTimers::Instance().Latest();
+    mLastFrame.gpuValid = gpu.valid;
+    mLastFrame.gpuMs = gpu.totalMs;
+    mLastFrame.gpuScene3dMs = gpu.scene3dMs;
+    mLastFrame.gpuPostMs = gpu.postMs;
+    mLastFrame.gpuHudMs = gpu.hudMs;
 }
 
 void PerfMetricsCollector::RecordDrawCall() noexcept {
@@ -85,6 +93,8 @@ SceneBenchResult PerfMetricsCollector::Summarize(const std::string& slug, int32_
     double sumDraws = 0.0;
     double sumRdp = 0.0;
     double sumBinds = 0.0;
+    double sumGpuMs = 0.0, sumGpuScene = 0.0, sumGpuPost = 0.0, sumGpuHud = 0.0;
+    std::vector<double> sortedGpuMs;
 
     for (const auto& s : samples) {
         sortedFrameMs.push_back(s.totalFrameMs);
@@ -94,6 +104,13 @@ SceneBenchResult PerfMetricsCollector::Summarize(const std::string& slug, int32_
         sumDraws += static_cast<double>(s.drawCalls);
         sumRdp += static_cast<double>(s.rdpStateChanges);
         sumBinds += static_cast<double>(s.gpuStateBinds);
+        if (s.gpuValid) {
+            sortedGpuMs.push_back(s.gpuMs);
+            sumGpuMs += s.gpuMs;
+            sumGpuScene += s.gpuScene3dMs;
+            sumGpuPost += s.gpuPostMs;
+            sumGpuHud += s.gpuHudMs;
+        }
     }
 
     std::sort(sortedFrameMs.begin(), sortedFrameMs.end());
@@ -108,6 +125,18 @@ SceneBenchResult PerfMetricsCollector::Summarize(const std::string& slug, int32_
     res.avgDrawCalls = sumDraws * invN;
     res.avgRdpStateChanges = sumRdp * invN;
     res.avgGpuStateBinds = sumBinds * invN;
+    if (!sortedGpuMs.empty()) {
+        std::sort(sortedGpuMs.begin(), sortedGpuMs.end());
+        const size_t g = sortedGpuMs.size();
+        const double invG = 1.0 / static_cast<double>(g);
+        res.gpuValidFrames = static_cast<uint32_t>(g);
+        res.avgGpuMs = sumGpuMs * invG;
+        res.p99GpuMs =
+            sortedGpuMs[std::min(g - 1, static_cast<size_t>(std::ceil(0.99 * static_cast<double>(g))) - 1)];
+        res.avgGpuScene3dMs = sumGpuScene * invG;
+        res.avgGpuPostMs = sumGpuPost * invG;
+        res.avgGpuHudMs = sumGpuHud * invG;
+    }
     return res;
 }
 

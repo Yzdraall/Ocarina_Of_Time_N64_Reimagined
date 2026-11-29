@@ -3,6 +3,8 @@
 #include "cli/ModTestArgs.h"
 #include "core/HardwareProfiles.h"
 #include "gpu/ShaderDiskCache.h"
+#include "gpu/M4PostFx.h"
+#include "gpu/M4Settings.h"
 #include "testing/PerfMetrics.h"
 #include "testing/PngCapture.h"
 
@@ -356,6 +358,9 @@ void WriteScenesJson(std::ofstream& out) {
         out << "      \"p99_frame_ms\": " << r.p99FrameMs << ",\n";
         out << "      \"cpu_sim_ms\": " << r.avgCpuSimMs << ",\n";
         out << "      \"gpu_submit_ms\": " << r.avgGpuSubmitMs << ",\n";
+        out << "      \"gpu_timeline\": { \"valid_frames\": " << r.gpuValidFrames << ", \"avg_ms\": " << r.avgGpuMs
+            << ", \"p99_ms\": " << r.p99GpuMs << ", \"scene3d_ms\": " << r.avgGpuScene3dMs
+            << ", \"post_ms\": " << r.avgGpuPostMs << ", \"hud_ms\": " << r.avgGpuHudMs << " },\n";
         out << "      \"draw_calls\": " << r.avgDrawCalls << ",\n";
         out << "      \"rdp_state_changes\": " << r.avgRdpStateChanges << ",\n";
         out << "      \"gpu_state_binds\": " << r.avgGpuStateBinds << ",\n";
@@ -397,21 +402,37 @@ void WriteM1BaselineJson() {
 }
 
 void PrintScenesTable() {
-    std::printf("%-15s | %8s | %8s | %8s | %8s | %6s | %7s | %7s | %10s | %5s | %s\n", "Scene", "avg_ms", "p99_ms",
-                "cpu_ms", "gpu_ms", "draws", "rdp_chg", "binds", "heap_delta", "frame", "PNG");
+    std::printf("%-15s | %8s | %8s | %8s | %8s | %6s | %7s | %7s | %10s | %5s | %s | %s\n", "Scene", "avg_ms",
+                "p99_ms", "cpu_ms", "gpu_ms", "draws", "rdp_chg", "binds", "heap_delta", "frame", "PNG",
+                "gpu_timeline avg/p99 (scene3d+post+hud)");
     std::printf("---------------------------------------------------------------------------------------------------"
                 "-----------------------\n");
     for (size_t i = 0; i < g_harness.sceneResults.size(); ++i) {
         const auto& r = g_harness.sceneResults[i];
         const uint32_t captureFrame = i < g_harness.sceneCaptureFrames.size() ? g_harness.sceneCaptureFrames[i] : 0;
-        std::printf("%-15s | %8.3f | %8.3f | %8.3f | %8.3f | %6.1f | %7.1f | %7.1f | %10lld | %5u | %s\n",
+        std::printf("%-15s | %8.3f | %8.3f | %8.3f | %8.3f | %6.1f | %7.1f | %7.1f | %10lld | %5u | %s | "
+                    "%.3f/%.3f (%.3f+%.3f+%.3f) n=%u\n",
                     r.slug.c_str(), r.avgFrameMs, r.p99FrameMs, r.avgCpuSimMs, r.avgGpuSubmitMs, r.avgDrawCalls,
                     r.avgRdpStateChanges, r.avgGpuStateBinds, static_cast<long long>(r.heapBytesDelta), captureFrame,
-                    r.captureValid ? "PASS" : "FAIL");
+                    r.captureValid ? "PASS" : "FAIL", r.avgGpuMs, r.p99GpuMs, r.avgGpuScene3dMs, r.avgGpuPostMs,
+                    r.avgGpuHudMs, r.gpuValidFrames);
     }
 }
 
+void PrintM4PostStats() {
+    const oot::gpu::M4PostStats st = oot::gpu::M4PostFx::Instance().Stats();
+    const oot::gpu::M4RenderSettings m4 = oot::gpu::GetM4Settings();
+    std::printf("M4 Scene: ready=%s rz=%d hdr=%d target=%ux%u msaa=%u bloom_levels=%u bloom=%d tonemap=%d cas=%d "
+                "prehud=%llu endframe=%llu copies=%llu creations=%llu\n",
+                oot::gpu::M4PostFx::Instance().IsReady() ? "YES" : "NO", m4.reversedZ ? 1 : 0, m4.hdrScene ? 1 : 0,
+                st.sceneWidth, st.sceneHeight, st.sceneSamples, st.bloomLevels, m4.bloom ? 1 : 0, m4.tonemap ? 1 : 0,
+                m4.cas ? 1 : 0, static_cast<unsigned long long>(st.compositesPreHud),
+                static_cast<unsigned long long>(st.compositesEndFrame), static_cast<unsigned long long>(st.sceneCopies),
+                static_cast<unsigned long long>(st.targetCreations));
+}
+
 void PrintLeakAndDeterminism() {
+    PrintM4PostStats();
     std::printf("20-Room Leak Test: warmup=%llu B, end=%llu B, delta=%lld B -> %s\n",
                 static_cast<unsigned long long>(g_harness.stressBaselineBytes),
                 static_cast<unsigned long long>(g_harness.stressEndBytes),

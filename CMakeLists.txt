@@ -12,6 +12,9 @@ option(OOT_BUILD_ENGINE "Build full Shipwright soh.exe engine target" ON)
 # takes ~55 min and a parallel one can run out of memory, so iteration builds keep it off; benchmark parity
 # builds (same flags as the recorded M1 reference) configure with -DOOT_ENABLE_LTCG=ON.
 option(OOT_ENABLE_LTCG "Keep Shipwright's whole-program optimization (/GL + /LTCG) on soh in Release" OFF)
+# Shipwright links soh with a full PDB and /OPT:ICF: ~8 min per link here. Iteration builds use a FASTLINK PDB
+# (symbols stay in the .obj files) without identical-COMDAT folding: same code, link in about a minute.
+option(OOT_FAST_LINK "Iteration link of soh.exe: /DEBUG:FASTLINK /OPT:NOICF" ON)
 
 # Serialize the memory-heavy link steps; compiles stay parallel.
 set_property(GLOBAL APPEND PROPERTY JOB_POOLS link_pool=1)
@@ -36,6 +39,13 @@ add_library(oot_reimagined_core STATIC
     src/cli/ModTestArgs.h
     src/gpu/ShaderDiskCache.cpp
     src/gpu/ShaderDiskCache.h
+    src/gpu/GpuTimers.cpp
+    src/gpu/GpuTimers.h
+    src/gpu/M4Settings.cpp
+    src/gpu/M4Settings.h
+    src/gpu/M4PostFx.cpp
+    src/gpu/M4PostFx.h
+    src/gpu/M4Gbi.h
     src/testing/PerfMetrics.cpp
     src/testing/PerfMetrics.h
 )
@@ -100,6 +110,10 @@ if(OOT_BUILD_ENGINE)
 
     if(TARGET soh AND NOT OOT_ENABLE_LTCG)
         set_target_properties(soh PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE FALSE)
+    endif()
+    if(TARGET soh AND MSVC AND OOT_FAST_LINK AND NOT OOT_ENABLE_LTCG)
+        # Later linker options win over Shipwright's /DEBUG and /OPT:ICF.
+        target_link_options(soh PRIVATE /DEBUG:FASTLINK /OPT:NOICF)
     endif()
 
     # Compile full engine harness & PNG capture directly into the real soh.exe binary

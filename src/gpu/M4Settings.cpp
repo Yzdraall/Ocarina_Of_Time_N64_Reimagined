@@ -1,0 +1,103 @@
+#include "gpu/M4Settings.h"
+
+#include "core/HardwareProfiles.h"
+
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+
+namespace oot::gpu {
+
+namespace {
+std::mutex g_mutex;
+bool g_hasOverrides = false;
+M4RenderSettings g_overrides{};
+} // namespace
+
+M4RenderSettings DefaultM4SettingsForActiveProfile() noexcept {
+    using namespace oot::core;
+    const HardwareProfileConfig cfg = GetActiveProfileConfig();
+    const RenderPassToggles toggles = GetRenderPassToggles();
+
+    M4RenderSettings s{};
+    s.reversedZ = toggles.hdrRgba16fReversedZ && cfg.enableReversedZ;
+    s.hdrScene = toggles.hdrRgba16fReversedZ && cfg.enableHdrSceneTarget;
+    s.sceneMsaa = (s.hdrScene && cfg.aaMode != AntiAliasingMode::Off) ? static_cast<uint32_t>(cfg.aaMode) : 1u;
+    s.alphaToCoverage = s.sceneMsaa > 1 && cfg.enableAlphaToCoverage && toggles.msaaAlphaToCoverage;
+    s.anisotropy = toggles.anisotropicAnd3Point ? cfg.anisotropicMaxSamples : 1u;
+    s.textureMips = s.anisotropy > 1;
+    s.tonemap = s.hdrScene && toggles.tonemapping && cfg.tonemap != TonemapOperator::None;
+    s.bloom = s.tonemap;
+    s.cas = s.hdrScene && cfg.id == HardwareProfileId::Ultra;
+    return s;
+}
+
+// OOT_M4="key=value,..." adjusts the profile values (testing and A/B captures without a rebuild).
+// Keys: rz, hdr, msaa, a2c, aniso, mips, bloom, tonemap, cas, knee, threshold, intensity, emissive, backdrop.
+void ApplyM4EnvOverrides(M4RenderSettings& s) noexcept {
+    static const std::string env = [] {
+        const char* v = std::getenv("OOT_M4");
+        return std::string(v != nullptr ? v : "");
+    }();
+    size_t pos = 0;
+    while (pos < env.size()) {
+        size_t end = env.find(',', pos);
+        if (end == std::string::npos) {
+            end = env.size();
+        }
+        const std::string item = env.substr(pos, end - pos);
+        pos = end + 1;
+        const size_t eq = item.find('=');
+        if (eq == std::string::npos) {
+            continue;
+        }
+        const std::string k = item.substr(0, eq);
+        const double v = std::atof(item.c_str() + eq + 1);
+        const bool b = v != 0.0;
+        if (k == "rz") s.reversedZ = b;
+        else if (k == "hdr") s.hdrScene = b;
+        else if (k == "msaa") s.sceneMsaa = static_cast<uint32_t>(v < 1.0 ? 1.0 : v);
+        else if (k == "a2c") s.alphaToCoverage = b;
+        else if (k == "aniso") s.anisotropy = static_cast<uint32_t>(v < 1.0 ? 1.0 : v);
+        else if (k == "mips") s.textureMips = b;
+        else if (k == "bloom") s.bloom = b;
+        else if (k == "tonemap") s.tonemap = b;
+        else if (k == "cas") s.cas = b;
+        else if (k == "knee") s.tonemapKnee = static_cast<float>(v);
+        else if (k == "threshold") s.bloomThreshold = static_cast<float>(v);
+        else if (k == "intensity") s.bloomIntensity = static_cast<float>(v);
+        else if (k == "emissive") s.emissiveGain = static_cast<float>(v);
+        else if (k == "backdrop") s.testHudBackdrop = b;
+    }
+}
+
+M4RenderSettings GetM4Settings() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_hasOverrides) {
+            return g_overrides;
+        }
+    }
+    M4RenderSettings s = DefaultM4SettingsForActiveProfile();
+    ApplyM4EnvOverrides(s);
+    return s;
+}
+
+void SetM4Overrides(const M4RenderSettings& settings) noexcept {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_overrides = settings;
+    g_hasOverrides = true;
+}
+
+void ClearM4Overrides() noexcept {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_hasOverrides = false;
+}
+
+bool HasM4Overrides() noexcept {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_hasOverrides;
+}
+
+} // namespace oot::gpu
