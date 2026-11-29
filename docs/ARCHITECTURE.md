@@ -23,8 +23,8 @@
 ## 3. Arborescence du Dépôt
 - `external/Shipwright/` : Socle moteur `9.3.1` upstream pinné (sous-module Git propre).
 - `patches/` : Patchs versionnés appliqués sur `Shipwright` (`01-shipwright.patch`) et `libultraship` (`02-libultraship.patch`).
-- `src/` : Modules natifs (`core/HardwareProfiles.*`, `cli/ModTestArgs.*`, `gpu/ShaderDiskCache.*`, `testing/PerfMetrics.*`, `testing/PngCapture.*`, `testing/ModTestHarness.*`).
-- `tests/` : Smoke tests et harnais déterministes (`test_m0_foundation.cpp`).
+- `src/` : Modules natifs (`core/HardwareProfiles.*`, `core/ModSettings.*`, `cli/ModTestArgs.*`, `anim/InterpolationMath.*`, `gpu/ShaderDiskCache.*`, `testing/PerfMetrics.*`, `testing/PngCapture.*`, `testing/ModTestHarness.*`).
+- `tests/` : Smoke tests et tests unitaires (`test_m0_foundation.cpp`, `test_m3_interpolation.cpp`).
 - `scripts/` : Scripts PowerShell portables (détection `vswhere`, audit sécurité `.zip`, extraction `runtime_assets/`, `vcpkg` partagé, build CMake+Ninja, gestion des patchs, garde-fou hygiène Git).
 - `roms/` *(ignoré)* : ROM personnelle validée cryptographiquement (`oot_base.z64`).
 - `runtime_assets/` *(ignoré)* : Archives `.o2r` (`oot.o2r`, `soh.o2r`) et `assets/` générées localement.
@@ -88,7 +88,65 @@ Gate formel (série distincte, machine chaude) : `avg 4.187 vs 4.278`, `p99 9.02
 - **Test de fuite 20 salles** : `delta = +2,084,864 B` (froid) / `-14,569,472 B` (chaud) → `PASS`.
 - **Invariant 20 Hz (`R_UPDATE_RATE == 3`)** : `PASS`.
 
-## 6. Notes de Build
+## 6. M3 — Interpolation Haute Fréquence & Widescreen Géométrique (`feat(m3)`)
+
+### 6.1 Base de mesure : correctif du chronomètre `graph.c`
+`RunFrame()` (`graph.c`) est une coroutine : chaque frame après la première reprend au label `nextFrame` via `goto`, ce qui saute l'initialisation des locales de la boucle, dont `uint64_t freq = GetFrequency()`. Le chronométrage ajouté en M1 divisait donc par une variable **non initialisée** (comportement indéfini). Dans les builds LTCG, l'emplacement de pile conservait par hasard la bonne valeur (les chiffres M1/M2 du §4/§5 sont cohérents entre eux); sans LTCG (`OOT_ENABLE_LTCG=OFF`, builds d'itération), les temps tombaient à ~6·10⁻⁵ ms. La fréquence est désormais lue à l'endroit où elle sert. Toutes les mesures M3 sont faites avec ce correctif, sur des binaires **sans LTCG** des deux côtés (iso-flags) :
+- **Avant** (`build/bench/m3_audit`) : moteur `fix(m2)` + correctif du chronomètre + compteurs d'interpolation + harnais M3 (mêmes métriques que le binaire final);
+- **M3** (`build/bench/m3`) : état commité.
+
+### 6.2 Interpolation (`frame_interpolation.cpp`, `src/anim/InterpolationMath.*`)
+- **Matrices rigides** : chaque `MtxF` interpolée est décomposée en translation + échelle + rotation; la rotation est interpolée en **SLERP quaternion au plus court arc**, l'échelle et la translation linéairement. Au-delà de 90° entre deux ticks, la rotation est prise telle quelle (`rotation_snaps`). Les matrices non affines ou d'échelle nulle (projections, billboards écrasés) gardent l'interpolation linéaire élément par élément.
+- **Ops Euler** (`Matrix_RotateZYX`, `Matrix_TranslateRotateZYX`, `Matrix_SetTranslateRotateYXZ`) : l'ancien lerp d'angles `s16` tournait dans le mauvais sens quand la représentation d'Euler basculait entre deux ticks. Les deux ticks sont maintenant évalués par le code matriciel du jeu sur l'identité puis interpolés comme transformations rigides. Le harnais vérifie à chaque run, avec le code moteur, que rejouer l'op via `Matrix_Mult`/`Matrix_Put` égale son application directe (erreur max `2.4·10⁻⁷`).
+- **Coupures** :
+  - *Caméra* : par vue, saut de l'œil (> 150 u et > 4 × le pas précédent + 50), rotation du regard (> 70° et > 3 × la précédente + 20°), ou changement de clé structurelle (scène, salle, caméra active, état/caméra de cinématique). Le pas mémorisé après une coupure est plafonné au seuil : un mouvement rapide continu (Grappin, Epona, projectile à 200 u/tick) ne coupe qu'à son départ.
+  - *Acteurs* : époque par acteur incrémentée à `Actor_Init` (réutilisation de slot) et sur saut de position selon la même règle.
+  - *Tick coupé* : sur une coupure caméra, le tick entier est affiché sans interpolation. Sans cela, la géométrie placée relativement à l'œil (soleil, lune, lens flare, pluie) et les nœuds de lumière réutilisés d'une scène à l'autre restaient interpolés à travers le saut (5 matrices par test avant correctif).
+- **Scroll UV** : Shipwright 9.3.1 interpole déjà `Gfx_TexScrollEx` (33 appels) et `Gfx_TwoTexScrollEx` (275 appels) de `x` vers `x + pas` sans repli (le modulo 2048 est appliqué avant), donc sans retour arrière; `Gfx_TexScroll`/`Gfx_TwoTexScroll` n'ont aucun appelant. Le seul scroll non interpolé, `Gfx_TwoTexScrollPrimColor` (config de dessin de scène `func_8009CF84`), passe désormais par `Gfx_TwoTexScrollEx`. Les 5 schémas d'appel réels, débordement du compteur `u32` compris, sont couverts par `tests/test_m3_interpolation.cpp` (26 vérifications).
+- **Dernière sous-frame = tick simulé** : SoH rejoue la display list brute à `t = 1`. `scripts/m3_audit.ps1` lance un process par fréquence (`--interp-fps=20/60/120/240`, même historique de simulation depuis le boot) et compare les captures : **18/18 identiques au pixel** à 60/120/240 Hz.
+
+### 6.3 Widescreen
+- **Hor+ et culling** : `WidescreenActorCulling` activé par défaut (`src/core/ModSettings.*`). Dans la bande latérale hors 4:3 et dans la profondeur vanilla, un acteur est dessiné **et mis à jour** (exclusions de glitchs de SoH conservées). Au-delà de la profondeur vanilla (`DisableDrawDistance = 2`), seuls les acteurs de décor (catégories BG, PROP, DOOR, CHEST) sont dessinés, sans mise à jour. `DisableLOD` suit `forceHighLodModels` du profil.
+- **Salles pré-rendues (`BgJpeg`, forme de salle 1)** : pillarbox 4:3 sans étirement. `Play_Draw` force le ratio du viewport de jeu (`aspectbridge`), `Fast3dGui` le centre; projection, culling et HUD suivent le même ratio. Parmi les 6 scènes de référence, aucune n'est pré-rendue dans Shipwright (le Marché est de forme 0) : le harnais charge des salles candidates et teste la première réellement pré-rendue (Ruelle, scène 30).
+- **HUD** : SoH ancre déjà les éléments du HUD aux bords réels de l'écran (`OTRGetRectDimensionFromLeftEdge`/`RightEdge`), sans étirement. C'est vérifié par les captures `edge_1280x720.png` / `edge_1680x720.png`, pas réimplémenté.
+
+### 6.4 Résultats Avant vs M3 (`benchmarks/m3_interpolated.json`)
+| Test | Avant | M3 |
+| :--- | :--- | :--- |
+| Téléportation +1500 u (120 Hz, 10 ticks) | 5 matrices interpolées à travers le saut, 83 matrices « papier » (déformation d'échelle max **74 %**), 0 coupure acteur → FAIL | **0** saut, 0 papier (déformation max 3.5·10⁻⁷), 1 coupure acteur, 2 coupures caméra → PASS |
+| Changement de scène (120 Hz, 10 ticks) | 5 sauts, 98 papier (74 %) → FAIL | **0** saut, 0 papier → PASS |
+| Acteurs de la bande Hor+ dessinés, 16:9 | 20 / 80 → FAIL | **180 / 180** → PASS |
+| Idem 21:9 | 20 / 180 → FAIL | **340 / 340** → PASS |
+| Salle pré-rendue (Ruelle) | étirée (ratio image 1.597) → FAIL | **4:3 (1.333)**, centrée → PASS |
+| Matrices « papier » en jeu (6 scènes, 60/120/240 Hz) | 3 494 / 6 700 / 13 366 (déformation d'échelle max 74 %, `water_temple`) | **0 / 0 / 0** |
+| Coupures caméra parasites en jeu (6 scènes × 3 fréquences) | 0 | **0** |
+| NaN/Inf, sous-frames/tick = fps/20, captures déterministes, fuite 20 salles, `R_UPDATE_RATE == 3` | PASS | PASS |
+
+#### Gate de performance 20 Hz (`bench_ab.ps1 -GateBaseline fixm2_timer`, 6 tours entrelacés, médianes par scène)
+| Scène | Avant `avg_ms` | M3 `avg_ms` | Avant `p99_ms` | M3 `p99_ms` | Draws/f (Avant → M3) |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| `kokiri_forest` | 3.552 | 3.701 | 6.976 | 7.831 | 221.6 → 242.6 |
+| `hyrule_field` | 3.321 | 3.007 | 6.723 | 6.243 | 160.1 → 179.0 |
+| `market_day` | 3.869 | 3.721 | 7.946 | 6.686 | 193.3 → 207.2 |
+| `fire_temple` | 3.646 | 2.536 | 8.247 | 4.977 | 164.9 → 164.9 |
+| `water_temple` | 4.290 | 3.581 | 8.943 | 6.112 | 201.8 → 209.8 |
+| `ganons_castle` | 3.080 | 2.195 | 5.898 | 5.264 | 136.4 → 136.4 |
+| **Moyenne** | **3.626** | **3.124** | **7.456** | **6.186** | — |
+
+Gate **PASS** (0 crash / 6, `cpu` 1.194 vs 1.511, `gpu` 1.854 vs 2.006 ms). L'écart favorable à M3 n'est **pas** un gain attribuable : les tours 1 et 3 sont à égalité (3.00 vs 2.98, 3.86 vs 3.82 ms) et l'avance se concentre sur les tours où M3 passe en premier (dérive thermique). À 20 Hz, M3 dessine 0 à +10 % de draws (bande Hor+ et distance étendue) sans régression mesurable.
+
+### 6.5 Coût par fréquence (M3, run unique non entrelacé, indicatif)
+| Hz | Sous-frames/tick | `avg_tick_ms` (moy. 6 scènes) | ms par frame présentée | `p99_tick_ms` (moy.) | Draws/tick (moy.) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 20 | 1 | 2.368 | 2.368 | 4.524 | 190.0 |
+| 60 | 3 | 7.625 | 2.542 | 14.841 | 565.0 |
+| 120 | 6 | 16.140 | 2.690 | 34.437 | 1130.0 |
+| 240 | 12 | 25.665 | 2.139 | 52.876 | 2259.9 |
+
+Le coût d'un tick croît avec le nombre de sous-frames; une frame présentée coûte 2.1 à 2.7 ms en moyenne (1.3 à 3.3 ms selon la scène). Pour tenir en temps réel, un tick doit être rendu en moins de 50 ms (20 Hz de simulation) : c'est le cas en moyenne et au p99 jusqu'à 120 Hz; à 240 Hz la moyenne (25.7 ms) tient mais le p99 moyen (52.9 ms) dépasse le budget, donc des frames sont manquées en pointe sur cet iGPU (i5-1335U).
+
+## 7. Notes de Build
 - **LTCG** : Shipwright active `/GL` + `/LTCG` sur `soh` en Release. `OOT_ENABLE_LTCG=OFF` par défaut pour l'itération; les binaires de benchmark comparés à la référence M1 sont construits avec `-DOOT_ENABLE_LTCG=ON`. Les éditions de liens sont sérialisées (pool Ninja `link_pool=1`) et `LINK=/CGTHREADS:1` limite la RAM du code-gen LTCG.
 - **Dépendances d'en-têtes Ninja** : Ninja reconnaît le préfixe `/showIncludes` de `cl.exe` octet par octet. Avec un MSVC localisé (français), CMake écrit ce préfixe dans la page de code de la console de configuration, `cl.exe` l'émet dans celle de la console de build : si elles diffèrent, plus aucune dépendance d'en-tête n'est suivie. `toolchain_env.ps1` fixe `VSLANG=1033` (effectif avec le pack de langue anglais); sinon, configurer et compiler depuis la même console.
+- **Isolation des réglages entre runs** : le moteur sauvegarde `runtime_assets/shipofharkinian.json` à la sortie. `bench_ab.ps1` et `m3_audit.ps1` le restaurent avant chaque run, pour que les réglages par défaut d'un binaire (M3 active le culling Hor+, la distance étendue et les modèles HD) ne fuient pas dans le run d'un autre; `bench_ab.ps1 -ConfigCVars 'gEnhancements.X=0,...'` force des réglages identiques pour tous les candidats.
 - **Export des patchs** : `export_patches.ps1` fait écrire le diff par Git (`--output`) pour préserver les octets non-ASCII des sources Shipwright.

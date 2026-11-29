@@ -24,13 +24,18 @@
 #include <ship/config/ConsoleVariable.h>
 #include <ship/window/Window.h>
 #include <fast/Fast3dWindow.h>
+#include <fast/interpreter.h>
 #include <fast/backends/gfx_direct3d_common.h>
 #include "soh/OTRGlobals.h"
+#include "soh/frame_interpolation.h"
+
+#include <cmath>
 
 extern "C" {
 #include "global.h"
 void Sram_InitDebugSave(void);
 void Play_Init(GameState* thisx);
+float OTRGetAspectRatio(void);
 }
 
 namespace {
@@ -68,15 +73,84 @@ constexpr int32_t kStressTestEntrances[] = {
 constexpr uint32_t kHarnessRngSeed = 0x00700764;
 constexpr uint32_t kCaptureSceneGameplayFrame = 150;
 
+// M3: every reference scene is measured at each interpolation rate; the cut, culling and leak tests run at
+// kM3TestFps. The simulation stays at 20 Hz (R_UPDATE_RATE == 3) throughout.
+constexpr uint32_t kM3InterpolationFps[] = { 20, 60, 120, 240 };
+constexpr uint32_t kM3TestFps = 120;
+constexpr uint32_t kM3SettleTicks = 40;
+constexpr uint32_t kM3CutWindowTicks = 10;
+constexpr uint32_t kM3CullSampleStart = 30;
+constexpr uint32_t kM3CullSampleTicks = 20;
+constexpr float kM3TeleportHeight = 1500.0f;
+constexpr int32_t kM3TestEntrance = ENTR_KOKIRI_FOREST_0;
+constexpr int32_t kM3CutEntrance = ENTR_LINKS_HOUSE_CHILD_SPAWN;
+constexpr uint32_t kM3WindowHeight = 720;
+constexpr uint32_t kM3WideWidth = 1280;      // 16:9
+constexpr uint32_t kM3UltraWideWidth = 1680; // 21:9
+constexpr uint8_t kRoomShapePrerendered = 1; // MeshHeader type of rooms drawn on a pre-rendered 4:3 background
+// Rooms of the vanilla game drawn on a pre-rendered background: the pillarbox test uses the first one whose loaded
+// room really has the pre-rendered shape (and fails if none has).
+constexpr int32_t kM3PrerenderedEntrances[] = {
+    ENTR_MARKET_DAY_CASTLE_EXIT,
+    ENTR_BACK_ALLEY_DAY_0,
+    ENTR_BAZAAR_0,
+    ENTR_HAPPY_MASK_SHOP_0,
+};
+
 enum class HarnessPhase {
     Inactive = 0,
     M0Verify,
     SceneWarmup,
     SceneMeasure,
     PauseVerify,
+    M3Teleport,
+    M3SceneCut,
+    M3Culling,
+    M3Prerendered,
     RoomStressTest,
     Done,
     Failed,
+};
+
+struct M3SceneInterp {
+    uint32_t subframesPerTick = 0;  // sub-frames presented in the last measured tick
+    uint32_t subframeMismatchTicks = 0;
+    FrameInterpolationStats stats{};
+    int32_t roomShape = -1;
+    bool prerenderedRoom = false;
+    float captureAspect = 0.0f;
+    bool captureAspectOk = false;
+};
+
+struct M3Pass {
+    uint32_t fps = 0;
+    std::vector<oot::testing::SceneBenchResult> scenes;
+    std::vector<M3SceneInterp> interp;
+    std::vector<uint32_t> captureFrames;
+};
+
+struct M3CutTest {
+    FrameInterpolationStats stats{};
+    bool done = false;
+};
+
+struct M3PrerenderedTest {
+    size_t candidate = 0;
+    bool found = false;
+    int32_t entrance = -1;
+    int32_t sceneNum = -1;
+    std::vector<int32_t> candidateShapes; // room shape seen in each visited candidate
+    float captureAspect = 0.0f;
+    bool captureArmed = false;
+    bool captureValid = false;
+};
+
+struct M3CullSample {
+    uint32_t windowWidth = 0;
+    float aspect = 0.0f;
+    uint32_t bandActorSamples = 0; // actor-ticks inside the widescreen band (outside the 4:3 frame)
+    uint32_t bandActorsDrawn = 0;
+    bool captureValid = false;
 };
 
 struct HarnessState {
@@ -118,6 +192,17 @@ struct HarnessState {
     int64_t stressDeltaBytes = 0;
     bool stressPassed = false;
     bool determinism20HzOk = true;
+
+    // M3
+    size_t m3PassIndex = 0;
+    std::vector<M3Pass> m3Passes;
+    M3SceneInterp m3CurrentScene{};
+    M3CutTest m3Teleport{};
+    M3CutTest m3SceneCut{};
+    std::vector<M3CullSample> m3Cull;
+    M3PrerenderedTest m3Prerendered{};
+    bool m3CullCaptureArmed = false;
+    float m3EulerReplayMaxError = -1.0f; // measured once, at the first Play_Init
 
     bool shouldExit = false;
     int exitCode = 0;
@@ -204,7 +289,8 @@ bool ArmActiveFramebufferCapture() {
     return true;
 }
 
-bool CaptureActiveFramebufferToPng(const std::string& path, double& outMean, double& outStdDev) {
+bool CaptureActiveFramebufferToPng(const std::string& path, double& outMean, double& outStdDev,
+                                   float* outAspect = nullptr) {
     auto ctx = Ship::Context::GetRawInstance();
     if (!ctx) {
         return false;
@@ -227,6 +313,30 @@ bool CaptureActiveFramebufferToPng(const std::string& path, double& outMean, dou
     if (!rapi->ConsumeFrameCaptureRGBA8(w, h, rgba)) {
         return false;
     }
+    if (outAspect != nullptr && h > 0) {
+        // Aspect of the picture actually shown: pillarbox bars are columns of exact black at both edges of the
+        // window back buffer, so they are excluded from the width.
+        auto columnIsBar = [&](uint32_t x) {
+            for (uint32_t y = 0; y < h; ++y) {
+                const uint8_t* px = &rgba[(static_cast<size_t>(y) * w + x) * 4];
+                if (px[0] != 0 || px[1] != 0 || px[2] != 0) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        uint32_t left = 0;
+        while (left < w && columnIsBar(left)) {
+            ++left;
+        }
+        uint32_t right = w;
+        while (right > left && columnIsBar(right - 1)) {
+            --right;
+        }
+        *outAspect = static_cast<float>(right - left) / static_cast<float>(h);
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
     if (!oot::testing::WriteRgba8Png(path, w, h, rgba.data())) {
         return false;
     }
@@ -424,6 +534,475 @@ void TriggerSceneTransition(PlayState* play, int32_t entranceIndex, uint8_t link
     play->transitionType = TRANS_TYPE_INSTANT;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// M3: sub-frame interpolation, cut detection, Hor+ culling, pre-rendered room pillarbox
+
+bool IsM3() {
+    return g_harness.args.suite == oot::cli::ModTestSuite::M3;
+}
+
+void SetInterpolationFps(uint32_t fps) {
+    if (auto ctx = Ship::Context::GetRawInstance()) {
+        if (auto cvars = ctx->GetConsoleVariables()) {
+            cvars->SetInteger(CVAR_SETTING("InterpolationFPS"), static_cast<int32_t>(fps));
+        }
+    }
+}
+
+std::shared_ptr<Fast::Interpreter> ActiveInterpreter() {
+    auto ctx = Ship::Context::GetRawInstance();
+    auto wnd = ctx ? std::dynamic_pointer_cast<Fast::Fast3dWindow>(ctx->GetWindow()) : nullptr;
+    return wnd ? wnd->GetInterpreterWeak().lock() : nullptr;
+}
+
+// Frames presented for the tick that just ran (RunCommands draws one per interpolation step).
+uint32_t PresentedSubframesLastTick() {
+    const auto interp = ActiveInterpreter();
+    return interp ? static_cast<uint32_t>(interp->mInterpolationIndex) : 0u;
+}
+
+void SetGameWindowWidth(uint32_t width) {
+    auto ctx = Ship::Context::GetRawInstance();
+    if (auto wnd = ctx ? std::dynamic_pointer_cast<Fast::Fast3dWindow>(ctx->GetWindow()) : nullptr) {
+        wnd->SetCurrentDimensions(false, width, kM3WindowHeight);
+    }
+}
+
+std::string M3CaptureDir() {
+    return (g_harness.captureDir / ("hz" + std::to_string(g_harness.m3Passes[g_harness.m3PassIndex].fps))).string();
+}
+
+// Frame interpolation replays an Euler op as Matrix_Mult(op evaluated on identity) (or Matrix_Put for the
+// SetTranslateRotate variant). Checks that this equals the game's direct application on an arbitrary current
+// matrix, with the engine's own matrix code. Returns the largest absolute element error.
+float VerifyEulerReplayEquivalence() {
+    uint32_t lcg = 0x2545F491u;
+    auto next = [&lcg]() {
+        lcg = lcg * 1664525u + 1013904223u;
+        return static_cast<s16>(lcg >> 16);
+    };
+    auto maxDiff = [](const MtxF& a, const MtxF& b) {
+        float m = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                m = std::max(m, std::fabs(a.mf[i][j] - b.mf[i][j]));
+            }
+        }
+        return m;
+    };
+    float worst = 0.0f;
+    for (int i = 0; i < 64; ++i) {
+        Vec3s rot = { next(), next(), next() };
+        Vec3f pos = { next() / 64.0f, next() / 64.0f, next() / 64.0f };
+        MtxF base, direct, op, replay;
+
+        Matrix_Push();
+        Matrix_Put(&gMtxFClear);
+        Matrix_Translate(next() / 32.0f, next() / 32.0f, next() / 32.0f, MTXMODE_APPLY);
+        Matrix_RotateZYX(next(), next(), next(), MTXMODE_APPLY);
+        Matrix_Scale(1.5f, 0.75f, 2.0f, MTXMODE_APPLY);
+        Matrix_Get(&base);
+
+        Matrix_RotateZYX(rot.x, rot.y, rot.z, MTXMODE_APPLY);
+        Matrix_Get(&direct);
+        Matrix_Put(&gMtxFClear);
+        Matrix_RotateZYX(rot.x, rot.y, rot.z, MTXMODE_APPLY);
+        Matrix_Get(&op);
+        Matrix_Put(&base);
+        Matrix_Mult(&op, MTXMODE_APPLY);
+        Matrix_Get(&replay);
+        worst = std::max(worst, maxDiff(direct, replay));
+
+        Matrix_Put(&base);
+        Matrix_TranslateRotateZYX(&pos, &rot);
+        Matrix_Get(&direct);
+        Matrix_Put(&gMtxFClear);
+        Matrix_TranslateRotateZYX(&pos, &rot);
+        Matrix_Get(&op);
+        Matrix_Put(&base);
+        Matrix_Mult(&op, MTXMODE_APPLY);
+        Matrix_Get(&replay);
+        worst = std::max(worst, maxDiff(direct, replay));
+        Matrix_Pop();
+    }
+    return worst;
+}
+
+int32_t CurrentRoomShape(PlayState* play) {
+    return play->roomCtx.curRoom.meshHeader != nullptr ? play->roomCtx.curRoom.meshHeader->base.type : -1;
+}
+
+bool IsPrerenderedRoom(PlayState* play) {
+    return CurrentRoomShape(play) == kRoomShapePrerendered;
+}
+
+// An actor sits in the widescreen band when its bounding sphere is inside the vertical and depth limits of the
+// N64 culling volume but horizontally outside the original 4:3 frame and inside the wider window. On a Hor+ view
+// such an actor is visible, so it must be drawn (popping at the screen edges otherwise).
+void SampleEdgeActors(PlayState* play, M3CullSample& sample) {
+    const float lateral = OTRGetAspectRatio() / (4.0f / 3.0f);
+    for (int32_t cat = 0; cat < ACTORCAT_MAX; ++cat) {
+        for (Actor* actor = play->actorCtx.actorLists[cat].head; actor != nullptr; actor = actor->next) {
+            if (actor->draw == nullptr || actor->init != nullptr || (actor->flags & ACTOR_FLAG_REACT_TO_LENS) ||
+                actor->id == ACTOR_EN_VIEWER) {
+                continue;
+            }
+            const Vec3f& p = actor->projectedPos;
+            const float invW = (actor->projectedW < 1.0f) ? 1.0f : 1.0f / actor->projectedW;
+            const bool inDepth = p.z > -actor->uncullZoneScale && p.z < actor->uncullZoneForward + actor->uncullZoneScale;
+            const bool inHeight = ((p.y + actor->uncullZoneDownward) * invW) > -1.0f &&
+                                  ((p.y - actor->uncullZoneScale) * invW) < 1.0f;
+            const float x = (std::fabs(p.x) - actor->uncullZoneScale) * invW;
+            if (inDepth && inHeight && x >= 1.0f && x < lateral) {
+                ++sample.bandActorSamples;
+                sample.bandActorsDrawn += actor->isDrawn ? 1u : 0u;
+            }
+        }
+    }
+}
+
+void WriteStatsJson(std::ofstream& out, const FrameInterpolationStats& s, const char* indent) {
+    out << "{\n";
+    out << indent << "  \"interpolated_ops\": " << s.interpolatedOps << ",\n";
+    out << indent << "  \"unmatched_children\": " << s.unmatchedChildren << ",\n";
+    out << indent << "  \"slerp_matrices\": " << s.slerpMatrices << ",\n";
+    out << indent << "  \"rotation_snaps\": " << s.rotationSnaps << ",\n";
+    out << indent << "  \"linear_matrices\": " << s.linearMatrices << ",\n";
+    out << indent << "  \"non_finite_matrices\": " << s.nonFiniteMatrices << ",\n";
+    out << indent << "  \"paper_matrices\": " << s.paperMatrices << ",\n";
+    out << indent << "  \"max_scale_deviation\": " << s.maxScaleDeviation << ",\n";
+    out << indent << "  \"jump_lerps\": " << s.jumpLerps << ",\n";
+    out << indent << "  \"camera_cuts\": " << s.cameraCuts << ",\n";
+    out << indent << "  \"actor_cuts\": " << s.actorCuts << "\n";
+    out << indent << "}";
+}
+
+uint64_t TotalNonFinite() {
+    uint64_t n = g_harness.m3Teleport.stats.nonFiniteMatrices + g_harness.m3SceneCut.stats.nonFiniteMatrices;
+    for (const auto& pass : g_harness.m3Passes) {
+        for (const auto& si : pass.interp) {
+            n += si.stats.nonFiniteMatrices;
+        }
+    }
+    return n;
+}
+
+constexpr float kM3EulerReplayTolerance = 1e-3f;
+
+struct M3Verdicts {
+    bool eulerReplay = false;
+    bool subframes = true;
+    bool captures = true;
+    bool pillarbox = true;
+    bool finite = true;
+    bool teleport = false;
+    bool sceneCut = false;
+    bool edgeActors = true;
+    bool all = false;
+};
+
+M3Verdicts EvaluateM3() {
+    M3Verdicts v;
+    v.eulerReplay = g_harness.m3EulerReplayMaxError >= 0.0f &&
+                    g_harness.m3EulerReplayMaxError < kM3EulerReplayTolerance;
+    for (const auto& pass : g_harness.m3Passes) {
+        for (size_t i = 0; i < pass.scenes.size(); ++i) {
+            v.subframes = v.subframes && pass.interp[i].subframeMismatchTicks == 0;
+            v.captures = v.captures && pass.scenes[i].captureValid && pass.captureFrames[i] == kCaptureSceneGameplayFrame;
+            v.pillarbox = v.pillarbox && pass.interp[i].captureAspectOk;
+        }
+        v.captures = v.captures && pass.scenes.size() == std::size(kReferenceScenes);
+    }
+    v.finite = TotalNonFinite() == 0;
+    // A forced teleport must be detected and never drawn as an in-between pose; a scene change must cut the
+    // camera and never blend the new scene's actors with the previous scene's.
+    v.teleport = g_harness.m3Teleport.done && g_harness.m3Teleport.stats.jumpLerps == 0 &&
+                 g_harness.m3Teleport.stats.actorCuts >= 1;
+    v.sceneCut = g_harness.m3SceneCut.done && g_harness.m3SceneCut.stats.jumpLerps == 0 &&
+                 g_harness.m3SceneCut.stats.cameraCuts >= 1;
+    v.edgeActors = g_harness.m3Cull.size() == 2;
+    for (const auto& c : g_harness.m3Cull) {
+        v.edgeActors = v.edgeActors && c.captureValid && c.bandActorSamples > 0 && c.bandActorsDrawn == c.bandActorSamples;
+    }
+    const auto& pre = g_harness.m3Prerendered;
+    v.pillarbox = v.pillarbox && pre.found && pre.captureValid && std::fabs(pre.captureAspect - 4.0f / 3.0f) < 0.01f;
+    v.all = v.eulerReplay && v.subframes && v.captures && v.pillarbox && v.finite && v.teleport && v.sceneCut && v.edgeActors &&
+            g_harness.stressPassed && g_harness.determinism20HzOk;
+    return v;
+}
+
+void WriteM3Json(const M3Verdicts& v) {
+    std::error_code ec;
+    std::filesystem::create_directories(g_harness.benchmarkJsonPath.parent_path(), ec);
+    std::ofstream out(g_harness.benchmarkJsonPath, std::ios::trunc);
+    if (!out) {
+        std::fprintf(stderr, "[MOD-TEST][M3] Failed to write %s\n", g_harness.benchmarkJsonPath.string().c_str());
+        return;
+    }
+    out << "{\n";
+    out << "  \"milestone\": \"M3\",\n";
+    out << "  \"profile\": \"" << oot::core::GetActiveProfileConfig().name << "\",\n";
+    out << "  \"r_update_rate_20hz_invariant\": " << (g_harness.determinism20HzOk ? "true" : "false") << ",\n";
+    out << "  \"frames_per_scene\": " << g_harness.args.benchFramesPerScene << ",\n";
+    out << "  \"settings\": { \"widescreen_actor_culling\": "
+        << CVarGetInteger(CVAR_ENHANCEMENT("WidescreenActorCulling"), 0)
+        << ", \"draw_distance_multiplier\": " << CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1)
+        << ", \"disable_lod\": " << CVarGetInteger(CVAR_ENHANCEMENT("DisableLOD"), 0)
+        << ", \"prerendered_pillarbox\": " << CVarGetInteger(CVAR_ENHANCEMENT("PrerenderedPillarbox"), 1) << " },\n";
+    out << "  \"passes\": [\n";
+    for (size_t p = 0; p < g_harness.m3Passes.size(); ++p) {
+        const auto& pass = g_harness.m3Passes[p];
+        out << "    {\n";
+        out << "      \"interpolation_fps\": " << pass.fps << ",\n";
+        out << "      \"subframes_per_tick_expected\": " << pass.fps / 20 << ",\n";
+        out << "      \"scenes\": [\n";
+        for (size_t i = 0; i < pass.scenes.size(); ++i) {
+            const auto& r = pass.scenes[i];
+            const auto& si = pass.interp[i];
+            const double perPresented = si.subframesPerTick > 0 ? r.avgFrameMs / si.subframesPerTick : 0.0;
+            out << "        {\n";
+            out << "          \"slug\": \"" << r.slug << "\",\n";
+            out << "          \"ticks\": " << r.frameCount << ",\n";
+            out << "          \"avg_tick_ms\": " << r.avgFrameMs << ",\n";
+            out << "          \"p99_tick_ms\": " << r.p99FrameMs << ",\n";
+            out << "          \"avg_presented_frame_ms\": " << perPresented << ",\n";
+            out << "          \"cpu_sim_ms\": " << r.avgCpuSimMs << ",\n";
+            out << "          \"gpu_submit_ms\": " << r.avgGpuSubmitMs << ",\n";
+            out << "          \"draw_calls\": " << r.avgDrawCalls << ",\n";
+            out << "          \"heap_bytes_delta\": " << r.heapBytesDelta << ",\n";
+            out << "          \"subframes_per_tick\": " << si.subframesPerTick << ",\n";
+            out << "          \"subframe_mismatch_ticks\": " << si.subframeMismatchTicks << ",\n";
+            out << "          \"room_shape\": " << si.roomShape << ",\n";
+            out << "          \"prerendered_room\": " << (si.prerenderedRoom ? "true" : "false") << ",\n";
+            out << "          \"capture_aspect\": " << si.captureAspect << ",\n";
+            out << "          \"capture_aspect_ok\": " << (si.captureAspectOk ? "true" : "false") << ",\n";
+            out << "          \"capture_scene_frame\": " << pass.captureFrames[i] << ",\n";
+            out << "          \"capture_valid\": " << (r.captureValid ? "true" : "false") << ",\n";
+            out << "          \"interpolation\": ";
+            WriteStatsJson(out, si.stats, "          ");
+            out << "\n        }" << (i + 1 < pass.scenes.size() ? "," : "") << "\n";
+        }
+        out << "      ]\n";
+        out << "    }" << (p + 1 < g_harness.m3Passes.size() ? "," : "") << "\n";
+    }
+    out << "  ],\n";
+    out << "  \"teleport_test\": { \"interpolation_fps\": " << kM3TestFps << ", \"height\": " << kM3TeleportHeight
+        << ", \"window_ticks\": " << kM3CutWindowTicks << ", \"stats\": ";
+    WriteStatsJson(out, g_harness.m3Teleport.stats, "  ");
+    out << " },\n";
+    out << "  \"scene_cut_test\": { \"interpolation_fps\": " << kM3TestFps << ", \"window_ticks\": "
+        << kM3CutWindowTicks << ", \"stats\": ";
+    WriteStatsJson(out, g_harness.m3SceneCut.stats, "  ");
+    out << " },\n";
+    out << "  \"edge_culling\": [\n";
+    for (size_t i = 0; i < g_harness.m3Cull.size(); ++i) {
+        const auto& c = g_harness.m3Cull[i];
+        out << "    { \"window_width\": " << c.windowWidth << ", \"window_height\": " << kM3WindowHeight
+            << ", \"aspect\": " << c.aspect << ", \"band_actor_samples\": " << c.bandActorSamples
+            << ", \"band_actors_drawn\": " << c.bandActorsDrawn
+            << ", \"capture_valid\": " << (c.captureValid ? "true" : "false") << " }"
+            << (i + 1 < g_harness.m3Cull.size() ? "," : "") << "\n";
+    }
+    out << "  ],\n";
+    {
+        const auto& pre = g_harness.m3Prerendered;
+        out << "  \"prerendered_room_test\": { \"found\": " << (pre.found ? "true" : "false")
+            << ", \"entrance\": " << pre.entrance << ", \"scene\": " << pre.sceneNum << ", \"candidate_room_shapes\": [";
+        for (size_t i = 0; i < pre.candidateShapes.size(); ++i) {
+            out << (i ? ", " : "") << pre.candidateShapes[i];
+        }
+        out << "], \"window_aspect\": " << static_cast<float>(kM3WideWidth) / static_cast<float>(kM3WindowHeight)
+            << ", \"capture_aspect\": " << pre.captureAspect
+            << ", \"capture_valid\": " << (pre.captureValid ? "true" : "false") << " },\n";
+    }
+    out << "  \"room_cycle_leak_test\": { \"interpolation_fps\": " << kM3TestFps
+        << ", \"rooms_tested\": " << HarnessState::kTotalStressRooms
+        << ", \"warmup_private_bytes\": " << g_harness.stressBaselineBytes
+        << ", \"end_private_bytes\": " << g_harness.stressEndBytes << ", \"delta_bytes\": " << g_harness.stressDeltaBytes
+        << ", \"passed\": " << (g_harness.stressPassed ? "true" : "false") << " },\n";
+    out << "  \"euler_replay_max_error\": " << g_harness.m3EulerReplayMaxError << ",\n";
+    out << "  \"verdicts\": { \"euler_replay\": " << (v.eulerReplay ? "true" : "false")
+        << ", \"subframes\": " << (v.subframes ? "true" : "false")
+        << ", \"deterministic_captures\": " << (v.captures ? "true" : "false")
+        << ", \"prerendered_pillarbox\": " << (v.pillarbox ? "true" : "false")
+        << ", \"no_nan\": " << (v.finite ? "true" : "false") << ", \"teleport_cut\": " << (v.teleport ? "true" : "false")
+        << ", \"scene_cut\": " << (v.sceneCut ? "true" : "false")
+        << ", \"edge_actors_drawn\": " << (v.edgeActors ? "true" : "false")
+        << ", \"m3_pass\": " << (v.all ? "true" : "false") << " }\n";
+    out << "}\n";
+}
+
+void PrintM3Summary(const M3Verdicts& v) {
+    std::printf("\n=== M3 INTERPOLATION SUMMARY (%s) ===\n", oot::core::GetActiveProfileConfig().name);
+    std::printf("%5s | %-15s | %8s | %8s | %9s | %4s | %8s | %6s | %6s | %5s | %6s | %s\n", "Hz", "Scene", "tick_ms",
+                "p99_ms", "frame_ms", "sub", "interp", "snaps", "paper", "jumps", "aspect", "PNG");
+    for (const auto& pass : g_harness.m3Passes) {
+        for (size_t i = 0; i < pass.scenes.size(); ++i) {
+            const auto& r = pass.scenes[i];
+            const auto& si = pass.interp[i];
+            std::printf("%5u | %-15s | %8.3f | %8.3f | %9.3f | %4u | %8llu | %6llu | %6llu | %5llu | %6.3f | %s\n",
+                        pass.fps, r.slug.c_str(), r.avgFrameMs, r.p99FrameMs,
+                        si.subframesPerTick > 0 ? r.avgFrameMs / si.subframesPerTick : 0.0, si.subframesPerTick,
+                        static_cast<unsigned long long>(si.stats.interpolatedOps),
+                        static_cast<unsigned long long>(si.stats.rotationSnaps),
+                        static_cast<unsigned long long>(si.stats.paperMatrices),
+                        static_cast<unsigned long long>(si.stats.jumpLerps), si.captureAspect,
+                        r.captureValid ? "PASS" : "FAIL");
+        }
+    }
+    const auto& tp = g_harness.m3Teleport.stats;
+    const auto& sc = g_harness.m3SceneCut.stats;
+    std::printf("Euler op replay == direct application (max error %g): %s\n", g_harness.m3EulerReplayMaxError,
+                v.eulerReplay ? "PASS" : "FAIL");
+    std::printf("Sub-frames per tick == fps/20 on every tick: %s\n", v.subframes ? "PASS" : "FAIL");
+    std::printf("Deterministic captures (scene gameplay frame %u): %s\n", kCaptureSceneGameplayFrame,
+                v.captures ? "PASS" : "FAIL");
+    std::printf("Pre-rendered room (entrance %d, scene %d) capture aspect %.3f: %s\n", g_harness.m3Prerendered.entrance,
+                g_harness.m3Prerendered.sceneNum, g_harness.m3Prerendered.captureAspect,
+                g_harness.m3Prerendered.found ? "found" : "NOT FOUND");
+    std::printf("Pre-rendered rooms pillarboxed 4:3, 3D scenes at window ratio: %s\n", v.pillarbox ? "PASS" : "FAIL");
+    std::printf("No NaN/Inf interpolated matrix: %s\n", v.finite ? "PASS" : "FAIL");
+    std::printf("Teleport (+%.0f units): actor_cuts=%llu camera_cuts=%llu jump_lerps=%llu -> %s\n", kM3TeleportHeight,
+                static_cast<unsigned long long>(tp.actorCuts), static_cast<unsigned long long>(tp.cameraCuts),
+                static_cast<unsigned long long>(tp.jumpLerps), v.teleport ? "PASS" : "FAIL");
+    std::printf("Scene change: camera_cuts=%llu jump_lerps=%llu unmatched=%llu -> %s\n",
+                static_cast<unsigned long long>(sc.cameraCuts), static_cast<unsigned long long>(sc.jumpLerps),
+                static_cast<unsigned long long>(sc.unmatchedChildren), v.sceneCut ? "PASS" : "FAIL");
+    for (const auto& c : g_harness.m3Cull) {
+        std::printf("Edge actors at %ux%u (aspect %.3f): %u/%u drawn\n", c.windowWidth, kM3WindowHeight, c.aspect,
+                    c.bandActorsDrawn, c.bandActorSamples);
+    }
+    std::printf("Edge actors (Hor+ culling): %s\n", v.edgeActors ? "PASS" : "FAIL");
+    PrintLeakAndDeterminism();
+    std::printf("M3: %s\n\n", v.all ? "PASS" : "FAIL");
+    std::fflush(stdout);
+}
+
+void M3FinishScenePass(PlayState* play) {
+    auto& pass = g_harness.m3Passes[g_harness.m3PassIndex];
+    pass.scenes = g_harness.sceneResults;
+    pass.captureFrames = g_harness.sceneCaptureFrames;
+    g_harness.sceneResults.clear();
+    g_harness.sceneCaptureFrames.clear();
+    g_harness.sceneIndex = 0;
+
+    ++g_harness.m3PassIndex;
+    if (g_harness.m3PassIndex < g_harness.m3Passes.size()) {
+        SetInterpolationFps(g_harness.m3Passes[g_harness.m3PassIndex].fps);
+        const auto& spec = kReferenceScenes[0];
+        TriggerSceneTransition(play, spec.entranceIndex, spec.linkAge, spec.dayTime, spec.tunicValue);
+        g_harness.phase = HarnessPhase::SceneWarmup;
+    } else {
+        SetInterpolationFps(kM3TestFps);
+        TriggerSceneTransition(play, kM3TestEntrance, LINK_AGE_CHILD, 0x8000, EQUIP_VALUE_TUNIC_KOKIRI);
+        g_harness.phase = HarnessPhase::M3Teleport;
+    }
+    g_harness.phaseFrame = 0;
+    g_harness.pendingSceneTransition = true;
+}
+
+void M3Step(PlayState* play) {
+    ++g_harness.phaseFrame;
+    if (g_harness.phase == HarnessPhase::M3Teleport) {
+        if (g_harness.phaseFrame == kM3SettleTicks) {
+            FrameInterpolation_ResetStats();
+            GET_PLAYER(play)->actor.world.pos.y += kM3TeleportHeight;
+        } else if (g_harness.phaseFrame == kM3SettleTicks + kM3CutWindowTicks) {
+            FrameInterpolation_GetStats(&g_harness.m3Teleport.stats);
+            g_harness.m3Teleport.done = true;
+            // The window covers the scene change itself (load ticks included) and the first ticks of the new scene.
+            FrameInterpolation_ResetStats();
+            TriggerSceneTransition(play, kM3CutEntrance, LINK_AGE_CHILD, 0x8000, EQUIP_VALUE_TUNIC_KOKIRI);
+            g_harness.phase = HarnessPhase::M3SceneCut;
+            g_harness.phaseFrame = 0;
+            g_harness.pendingSceneTransition = true;
+        }
+        return;
+    }
+
+    if (g_harness.phase == HarnessPhase::M3SceneCut) {
+        if (g_harness.phaseFrame == kM3CutWindowTicks) {
+            FrameInterpolation_GetStats(&g_harness.m3SceneCut.stats);
+            g_harness.m3SceneCut.done = true;
+            g_harness.m3Cull.clear();
+            g_harness.m3Cull.push_back(M3CullSample{ kM3WideWidth });
+            SetGameWindowWidth(kM3WideWidth);
+            TriggerSceneTransition(play, kM3TestEntrance, LINK_AGE_CHILD, 0x8000, EQUIP_VALUE_TUNIC_KOKIRI);
+            g_harness.phase = HarnessPhase::M3Culling;
+            g_harness.phaseFrame = 0;
+            g_harness.pendingSceneTransition = true;
+        }
+        return;
+    }
+
+    // M3Culling: sample the widescreen band, then capture the frame for the HUD/edge inspection.
+    auto& sample = g_harness.m3Cull.back();
+    const uint32_t sampleEnd = kM3CullSampleStart + kM3CullSampleTicks;
+    if (g_harness.phaseFrame >= kM3CullSampleStart && g_harness.phaseFrame < sampleEnd) {
+        sample.aspect = OTRGetAspectRatio();
+        SampleEdgeActors(play, sample);
+    }
+    if (g_harness.phaseFrame + 1 == sampleEnd) {
+        g_harness.m3CullCaptureArmed = ArmActiveFramebufferCapture();
+    } else if (g_harness.phaseFrame == sampleEnd) {
+        double mean = 0.0, stdDev = 0.0;
+        const std::string name = "edge_" + std::to_string(sample.windowWidth) + "x" + std::to_string(kM3WindowHeight);
+        sample.captureValid = g_harness.m3CullCaptureArmed &&
+                              CaptureActiveFramebufferToPng((g_harness.captureDir / (name + ".png")).string(), mean,
+                                                            stdDev);
+        if (sample.windowWidth == kM3WideWidth) {
+            g_harness.m3Cull.push_back(M3CullSample{ kM3UltraWideWidth });
+            SetGameWindowWidth(kM3UltraWideWidth);
+            g_harness.phaseFrame = 0;
+        } else {
+            SetGameWindowWidth(kM3WideWidth);
+            g_harness.m3Prerendered = M3PrerenderedTest{};
+            g_harness.phase = HarnessPhase::M3Prerendered;
+            g_harness.phaseFrame = 0;
+            TriggerSceneTransition(play, kM3PrerenderedEntrances[0], LINK_AGE_CHILD, 0x8000,
+                                   EQUIP_VALUE_TUNIC_KOKIRI);
+            g_harness.pendingSceneTransition = true;
+        }
+    }
+}
+
+// Loads the candidate pre-rendered rooms in turn; the first one whose room has the pre-rendered shape is captured
+// at the 16:9 window size and must come out pillarboxed to 4:3.
+void M3PrerenderedStep(PlayState* play) {
+    auto& pre = g_harness.m3Prerendered;
+    ++g_harness.phaseFrame;
+    if (g_harness.phaseFrame == kM3SettleTicks && !pre.found) {
+        pre.candidateShapes.push_back(CurrentRoomShape(play));
+        if (IsPrerenderedRoom(play)) {
+            pre.found = true;
+            pre.entrance = kM3PrerenderedEntrances[pre.candidate];
+            pre.sceneNum = play->sceneNum;
+            pre.captureArmed = ArmActiveFramebufferCapture();
+            return;
+        }
+        ++pre.candidate;
+        if (pre.candidate < std::size(kM3PrerenderedEntrances)) {
+            g_harness.phaseFrame = 0;
+            TriggerSceneTransition(play, kM3PrerenderedEntrances[pre.candidate], LINK_AGE_CHILD, 0x8000,
+                                   EQUIP_VALUE_TUNIC_KOKIRI);
+            g_harness.pendingSceneTransition = true;
+            return;
+        }
+    } else if (g_harness.phaseFrame == kM3SettleTicks + 1 && pre.found) {
+        double mean = 0.0, stdDev = 0.0;
+        pre.captureValid = pre.captureArmed &&
+                           CaptureActiveFramebufferToPng((g_harness.captureDir / "prerendered_room.png").string(),
+                                                         mean, stdDev, &pre.captureAspect);
+    } else if (g_harness.phaseFrame < kM3SettleTicks) {
+        return;
+    }
+    g_harness.phase = HarnessPhase::RoomStressTest;
+    g_harness.stressCycle = 0;
+    g_harness.phaseFrame = 0;
+    TriggerSceneTransition(play, kStressTestEntrances[0], LINK_AGE_CHILD, 0x8000, EQUIP_VALUE_TUNIC_KOKIRI);
+    g_harness.pendingSceneTransition = true;
+}
+
 } // namespace
 
 extern "C" {
@@ -453,13 +1032,23 @@ void OotModTest_InitFromArgs(int argc, char* argv[]) {
     g_harness.runtimeAssetsDir = g_harness.repoRoot / "runtime_assets";
 
     const bool isM2 = (g_harness.args.suite == oot::cli::ModTestSuite::M2);
+    const char* captureName = IsM3() ? "m3" : (isM2 ? "m2" : "m1");
+    const char* jsonName = IsM3() ? "m3_interpolated.json" : (isM2 ? "m2_optimized.json" : "m1_baseline.json");
     if (!g_harness.args.captureDir.empty()) {
         const std::filesystem::path cap(g_harness.args.captureDir);
         g_harness.captureDir = cap.is_absolute() ? cap : (g_harness.repoRoot / cap);
     } else {
-        g_harness.captureDir = g_harness.repoRoot / "captures" / (isM2 ? "m2" : "m1");
+        g_harness.captureDir = g_harness.repoRoot / "captures" / captureName;
     }
-    g_harness.benchmarkJsonPath = g_harness.repoRoot / "benchmarks" / (isM2 ? "m2_optimized.json" : "m1_baseline.json");
+    g_harness.benchmarkJsonPath = g_harness.repoRoot / "benchmarks" / jsonName;
+    g_harness.m3Passes.clear();
+    if (IsM3() && g_harness.args.interpFps != 0) {
+        g_harness.m3Passes.push_back(M3Pass{ g_harness.args.interpFps });
+    } else if (IsM3()) {
+        for (const uint32_t fps : kM3InterpolationFps) {
+            g_harness.m3Passes.push_back(M3Pass{ fps });
+        }
+    }
 
 #ifdef _WIN32
     // Point SHIP_HOME & CWD to runtime_assets so Shipwright locates soh.o2r, oot.o2r, and assets/
@@ -505,7 +1094,8 @@ void OotModTest_OnEngineInitialized(void) {
         if (auto cvars = ctx->GetConsoleVariables()) {
             cvars->SetInteger(CVAR_VSYNC_ENABLED, g_harness.args.headlessBench ? 0 : 1);
             cvars->SetInteger(CVAR_SETTING("MatchRefreshRate"), 0);
-            cvars->SetInteger(CVAR_SETTING("InterpolationFPS"), 20);
+            cvars->SetInteger(CVAR_SETTING("InterpolationFPS"),
+                              IsM3() ? static_cast<int32_t>(g_harness.m3Passes.front().fps) : 20);
             cvars->SetInteger(CVAR_AUDIO("Mute"), 1);
         }
         if (auto wnd = std::dynamic_pointer_cast<Fast::Fast3dWindow>(ctx->GetWindow())) {
@@ -560,6 +1150,9 @@ void OotModTest_OnPlayInit(void* playStatePtr) {
     if (g_harness.phase == HarnessPhase::Inactive || playStatePtr == nullptr) {
         return;
     }
+    if (IsM3() && g_harness.m3EulerReplayMaxError < 0.0f) {
+        g_harness.m3EulerReplayMaxError = VerifyEulerReplayEquivalence();
+    }
     Rand_Seed(kHarnessRngSeed);
     g_harness.sceneInitGameplayFrame = static_cast<uint32_t>(static_cast<PlayState*>(playStatePtr)->gameplayFrames);
 }
@@ -604,6 +1197,8 @@ void OotModTest_OnFrameComplete(void* playStatePtr, double totalFrameMs, double 
             g_harness.sceneSamples.reserve(g_harness.args.benchFramesPerScene);
             g_harness.captureArmed = false;
             g_harness.sceneStartHeapBytes = oot::testing::PerfMetricsCollector::QueryProcessPrivateBytes();
+            g_harness.m3CurrentScene = M3SceneInterp{};
+            FrameInterpolation_ResetStats();
         }
         return;
     }
@@ -612,6 +1207,13 @@ void OotModTest_OnFrameComplete(void* playStatePtr, double totalFrameMs, double 
         oot::testing::PerfMetricsCollector::Instance().EndFrame(totalFrameMs, cpuSimMs, gpuSubmitMs);
         g_harness.sceneSamples.push_back(oot::testing::PerfMetricsCollector::Instance().LastFrame());
         ++g_harness.phaseFrame;
+        if (IsM3()) {
+            const uint32_t expected = g_harness.m3Passes[g_harness.m3PassIndex].fps / 20;
+            g_harness.m3CurrentScene.subframesPerTick = PresentedSubframesLastTick();
+            if (g_harness.m3CurrentScene.subframesPerTick != expected) {
+                ++g_harness.m3CurrentScene.subframeMismatchTicks;
+            }
+        }
 
         // Capture the frame whose simulation step is exactly kCaptureSceneGameplayFrame after Play_Init (RNG reseeded
         // there), so captures are pixel-reproducible run to run. Runs shorter than that capture their last frame.
@@ -623,11 +1225,22 @@ void OotModTest_OnFrameComplete(void* playStatePtr, double totalFrameMs, double 
         } else if (!g_harness.capturedCurrentScene && g_harness.captureArmed) {
             g_harness.captureSceneGameplayFrame = sceneFrame;
             const auto& spec = kReferenceScenes[g_harness.sceneIndex];
-            const std::filesystem::path capFile = g_harness.captureDir / (std::string(spec.slug) + ".png");
+            const std::filesystem::path capDir = IsM3() ? std::filesystem::path(M3CaptureDir()) : g_harness.captureDir;
+            const std::filesystem::path capFile = capDir / (std::string(spec.slug) + ".png");
             g_harness.currentSceneCapturePath = capFile.string();
             double meanLuma = 0.0, stdLuma = 0.0;
-            g_harness.currentSceneCaptureValid =
-                CaptureActiveFramebufferToPng(g_harness.currentSceneCapturePath, meanLuma, stdLuma);
+            g_harness.currentSceneCaptureValid = CaptureActiveFramebufferToPng(
+                g_harness.currentSceneCapturePath, meanLuma, stdLuma, &g_harness.m3CurrentScene.captureAspect);
+            if (IsM3()) {
+                // Pre-rendered rooms must be pillarboxed to 4:3; every 3D scene keeps the 16:9 window ratio.
+                g_harness.m3CurrentScene.roomShape = CurrentRoomShape(play);
+                g_harness.m3CurrentScene.prerenderedRoom = IsPrerenderedRoom(play);
+                const float expected = g_harness.m3CurrentScene.prerenderedRoom
+                                           ? 4.0f / 3.0f
+                                           : static_cast<float>(kM3WideWidth) / static_cast<float>(kM3WindowHeight);
+                g_harness.m3CurrentScene.captureAspectOk =
+                    std::fabs(g_harness.m3CurrentScene.captureAspect - expected) < 0.01f;
+            }
             g_harness.capturedCurrentScene = true;
             std::printf("[MOD-TEST][%s] Captured %s at scene gameplay frame %u (mean=%.2f, std=%.2f, valid=%s)\n",
                         oot::cli::ModTestSuiteToString(g_harness.args.suite), spec.slug,
@@ -644,9 +1257,15 @@ void OotModTest_OnFrameComplete(void* playStatePtr, double totalFrameMs, double 
                 g_harness.currentSceneCaptureValid));
             g_harness.sceneCaptureFrames.push_back(g_harness.capturedCurrentScene ? g_harness.captureSceneGameplayFrame
                                                                                   : 0u);
+            if (IsM3()) {
+                FrameInterpolation_GetStats(&g_harness.m3CurrentScene.stats);
+                g_harness.m3Passes[g_harness.m3PassIndex].interp.push_back(g_harness.m3CurrentScene);
+            }
 
             ++g_harness.sceneIndex;
-            if (g_harness.sceneIndex < std::size(kReferenceScenes)) {
+            if (g_harness.sceneIndex >= std::size(kReferenceScenes) && IsM3()) {
+                M3FinishScenePass(play);
+            } else if (g_harness.sceneIndex < std::size(kReferenceScenes)) {
                 const auto& nextSpec = kReferenceScenes[g_harness.sceneIndex];
                 TriggerSceneTransition(play, nextSpec.entranceIndex, nextSpec.linkAge, nextSpec.dayTime,
                                        nextSpec.tunicValue);
@@ -728,6 +1347,16 @@ void OotModTest_OnFrameComplete(void* playStatePtr, double totalFrameMs, double 
         return;
     }
 
+    if (g_harness.phase == HarnessPhase::M3Teleport || g_harness.phase == HarnessPhase::M3SceneCut ||
+        g_harness.phase == HarnessPhase::M3Culling) {
+        M3Step(play);
+        return;
+    }
+    if (g_harness.phase == HarnessPhase::M3Prerendered) {
+        M3PrerenderedStep(play);
+        return;
+    }
+
     if (g_harness.phase == HarnessPhase::RoomStressTest) {
         ++g_harness.phaseFrame;
         if (g_harness.phaseFrame < 5) {
@@ -754,7 +1383,13 @@ void OotModTest_OnFrameComplete(void* playStatePtr, double totalFrameMs, double 
                 }
             }
 
-            if (g_harness.args.suite == oot::cli::ModTestSuite::M2) {
+            if (IsM3()) {
+                const M3Verdicts verdicts = EvaluateM3();
+                WriteM3Json(verdicts);
+                PrintM3Summary(verdicts);
+                g_harness.phase = verdicts.all ? HarnessPhase::Done : HarnessPhase::Failed;
+                g_harness.exitCode = verdicts.all ? 0 : 1;
+            } else if (g_harness.args.suite == oot::cli::ModTestSuite::M2) {
                 auto& shaderCache = oot::gpu::ShaderDiskCache::Instance();
                 shaderCache.FlushToDisk();
                 const auto shaderStats = shaderCache.GetStats();

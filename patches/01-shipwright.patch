@@ -404,18 +404,19 @@ index bc2a3d14..ff266538 100644
              fprintf(stderr, "failed to extract %s\n", rom.c_str());
              return 1;
 diff --git a/soh/soh/OTRGlobals.cpp b/soh/soh/OTRGlobals.cpp
-index 67bd1777..330cc1f7 100644
+index 67bd1777..a3c641b9 100644
 --- a/soh/soh/OTRGlobals.cpp
 +++ b/soh/soh/OTRGlobals.cpp
-@@ -43,6 +43,7 @@
+@@ -43,6 +43,8 @@
  #include "frame_interpolation.h"
  #include "SohGui/SohMenu.h"
  #include "SohGui/SohGui.hpp"
++#include "core/ModSettings.h"
 +#include "testing/ModTestHarness.h"
  #include "variables.h"
  #include "z64.h"
  #include "macros.h"
-@@ -424,7 +425,9 @@ void OTRGlobals::RunExtract(int argc, char* argv[]) {
+@@ -424,7 +426,9 @@ void OTRGlobals::RunExtract(int argc, char* argv[]) {
      std::vector<std::string> args;
      if (argc > 1) {
          for (int i = 1; i < argc; i++) {
@@ -426,16 +427,395 @@ index 67bd1777..330cc1f7 100644
          }
      }
      Extractor extract;
-@@ -1623,6 +1626,7 @@ extern "C" void InitOTR(int argc, char* argv[]) {
+@@ -1623,6 +1627,8 @@ extern "C" void InitOTR(int argc, char* argv[]) {
      ShipInit::InitAll();
      Rando::StaticData::InitHashMaps();
      OTRGlobals::Instance->gRandoContext->AddExcludedOptions();
++    OotMod_ApplyDefaultSettings();
 +    OotModTest_OnEngineInitialized();
  }
  
  extern "C" void SaveManager_ThreadPoolWait() {
+diff --git a/soh/soh/frame_interpolation.cpp b/soh/soh/frame_interpolation.cpp
+index b519830d..31143c94 100644
+--- a/soh/soh/frame_interpolation.cpp
++++ b/soh/soh/frame_interpolation.cpp
+@@ -1,3 +1,4 @@
++#include <algorithm>
+ #include <vector>
+ #include <map>
+ #include <unordered_map>
+@@ -5,6 +6,7 @@
+ 
+ #include "frame_interpolation.h"
+ #include "soh/OTRGlobals.h"
++#include "anim/InterpolationMath.h"
+ 
+ /*
+ Frame interpolation.
+@@ -72,6 +74,7 @@ void Matrix_SetTranslateScaleMtx2(Mtx* mtx, f32 scaleX, f32 scaleY, f32 scaleZ,
+                                   f32 translateZ);
+ 
+ MtxF* Matrix_GetCurrent(void);
++extern MtxF gMtxFClear;
+ 
+ void SkinMatrix_MtxFMtxFMult(MtxF* mfA, MtxF* mfB, MtxF* dest);
+ }
+@@ -181,6 +184,7 @@ struct Path {
+ 
+ struct Recording {
+     Path root_path;
++    uint32_t camera_epoch = 0;
+ };
+ 
+ bool is_recording;
+@@ -195,6 +199,29 @@ bool has_inv_actor_mtx;
+ MtxF inv_actor_mtx;
+ size_t inv_actor_mtx_path_index;
+ 
++FrameInterpolationStats stats;
++constexpr float kPaperScaleDeviation = 0.05f;
++constexpr float kJumpLerpUnits = 1000.0f;
++// MTXMODE_APPLY of z64.h (not included by this C++ translation unit).
++constexpr u8 kMtxModeApply = 1;
++uint32_t record_tick;
++
++// Per-actor interpolation identity. The epoch is part of the actor's recording key, so bumping it makes the next
++// tick's pose start fresh instead of interpolating from another actor (slot reuse) or across a teleport.
++struct ActorTrack {
++    uint32_t epoch = 0;
++    uint32_t lastTick = 0;
++    OotMotionTrack motion{};
++};
++unordered_map<const void*, ActorTrack> actor_tracks;
++constexpr uint32_t kActorTrackPruneTicks = 64;
++
++struct CameraTrack {
++    OotCameraTrack track{};
++    uint32_t lastTick = 0;
++};
++unordered_map<const void*, CameraTrack> camera_tracks;
++
+ Data& append(Op op) {
+     auto& m = current_path.back()->ops[op];
+     current_path.back()->items.emplace_back(op, m.size());
+@@ -207,19 +234,54 @@ struct InterpolateCtx {
+     unordered_map<Mtx*, MtxF> mtx_replacements;
+     MtxF tmp_mtxf, tmp_mtxf2;
+     Vec3f tmp_vec3f;
+-    Vec3s tmp_vec3s;
+     MtxF actor_mtx;
+ 
+     MtxF* new_replacement(Mtx* addr) {
+         return &mtx_replacements[addr];
+     }
+ 
++    void record_matrix_metrics(MtxF* res, MtxF* o, MtxF* n) {
++        const float deviation = OotMtx_ScaleDeviation(res->mf, o->mf, n->mf, step);
++        if (deviation > kPaperScaleDeviation) {
++            ++stats.paperMatrices;
++        }
++        stats.maxScaleDeviation = std::max(stats.maxScaleDeviation, deviation);
++        if (OotMtx_TranslationStep(o->mf, n->mf) > kJumpLerpUnits) {
++            ++stats.jumpLerps;
++        }
++        if (!OotMtx_IsFinite(res->mf)) {
++            ++stats.nonFiniteMatrices;
++        }
++    }
++
++    // Rigid transforms (rotation + per-axis scale + translation) are interpolated as translation/scale lerp plus a
++    // shortest-arc slerp of the rotation: an element-wise lerp of two rotation matrices shrinks the model mid-turn
++    // ("paper effect"). Projections and sheared matrices keep the element-wise lerp. res may alias o.
+     void interpolate_mtxf(MtxF* res, MtxF* o, MtxF* n) {
+-        for (size_t i = 0; i < 4; i++) {
+-            for (size_t j = 0; j < 4; j++) {
+-                res->mf[i][j] = w * o->mf[i][j] + step * n->mf[i][j];
+-            }
++        MtxF out;
++        switch (OotMtx_InterpolateRigid(out.mf, o->mf, n->mf, step)) {
++            case OOT_RIGID_SLERP:
++                ++stats.slerpMatrices;
++                break;
++            case OOT_RIGID_SNAPPED:
++                ++stats.rotationSnaps;
++                break;
++            case OOT_RIGID_LINEAR:
++                ++stats.linearMatrices;
++                break;
+         }
++        record_matrix_metrics(&out, o, n);
++        *res = out;
++    }
++
++    // Euler-angle ops are evaluated with the game's own matrix code for both ticks, then blended as rigid
++    // transforms: a per-angle s16 lerp spins when the Euler representation flips between two ticks.
++    template <typename ApplyOp> void eval_on_identity(MtxF* out, ApplyOp&& apply) {
++        Matrix_Push();
++        Matrix_Put(&gMtxFClear);
++        apply();
++        Matrix_Get(out);
++        Matrix_Pop();
+     }
+ 
+     float lerp(f32 o, f32 n) {
+@@ -256,42 +318,6 @@ struct InterpolateCtx {
+         return lerp(o, n);
+     }
+ 
+-    s16 interpolate_angle(s16 os, s16 ns) {
+-        if (os == ns)
+-            return ns;
+-        int o = (u16)os;
+-        int n = (u16)ns;
+-        u16 res;
+-        int diff = o - n;
+-        if (-0x8000 <= diff && diff <= 0x8000) {
+-            if (diff < -0x4000 || diff > 0x4000) {
+-                return ns;
+-            }
+-            res = (u16)(w * o + step * n);
+-        } else {
+-            if (o < n) {
+-                o += 0x10000;
+-            } else {
+-                n += 0x10000;
+-            }
+-            diff = o - n;
+-            if (diff < -0x4000 || diff > 0x4000) {
+-                return ns;
+-            }
+-            res = (u16)(w * o + step * n);
+-        }
+-        if (os / 327 == ns / 327 && (s16)res / 327 != os / 327) {
+-            int bp = 0;
+-        }
+-        return res;
+-    }
+-
+-    void interpolate_angles(Vec3s* res, Vec3s* o, Vec3s* n) {
+-        res->x = interpolate_angle(o->x, n->x);
+-        res->y = interpolate_angle(o->y, n->y);
+-        res->z = interpolate_angle(o->z, n->z);
+-    }
+-
+     void interpolate_branch(Path* old_path, Path* new_path) {
+         for (auto& item : new_path->items) {
+             Data& new_op = new_path->ops[item.first][item.second];
+@@ -302,6 +328,7 @@ struct InterpolateCtx {
+                     interpolate_branch(&it->second[new_op.open_child.idx],
+                                        &new_path->children.find(new_op.open_child.key)->second[new_op.open_child.idx]);
+                 } else {
++                    ++stats.unmatchedChildren;
+                     interpolate_branch(&new_path->children.find(new_op.open_child.key)->second[new_op.open_child.idx],
+                                        &new_path->children.find(new_op.open_child.key)->second[new_op.open_child.idx]);
+                 }
+@@ -311,6 +338,7 @@ struct InterpolateCtx {
+             if (auto it = old_path->ops.find(item.first); it != old_path->ops.end()) {
+                 if (item.second < it->second.size()) {
+                     Data& old_op = it->second[item.second];
++                    ++stats.interpolatedOps;
+                     switch (item.first) {
+                         case Op::OpenChild:
+                             break;
+@@ -368,36 +396,44 @@ struct InterpolateCtx {
+                             break;
+                         }
+ 
+-                        case Op::MatrixRotateZYX:
+-                            Matrix_RotateZYX(interpolate_angle(old_op.matrix_rotate_zyx.x, new_op.matrix_rotate_zyx.x),
+-                                             interpolate_angle(old_op.matrix_rotate_zyx.y, new_op.matrix_rotate_zyx.y),
+-                                             interpolate_angle(old_op.matrix_rotate_zyx.z, new_op.matrix_rotate_zyx.z),
+-                                             new_op.matrix_rotate_zyx.mode);
++                        case Op::MatrixRotateZYX: {
++                            const auto& o = old_op.matrix_rotate_zyx;
++                            const auto& n = new_op.matrix_rotate_zyx;
++                            eval_on_identity(&tmp_mtxf, [&] { Matrix_RotateZYX(o.x, o.y, o.z, kMtxModeApply); });
++                            eval_on_identity(&tmp_mtxf2, [&] { Matrix_RotateZYX(n.x, n.y, n.z, kMtxModeApply); });
++                            interpolate_mtxf(&tmp_mtxf, &tmp_mtxf, &tmp_mtxf2);
++                            Matrix_Mult(&tmp_mtxf, n.mode);
+                             break;
++                        }
+ 
+-                        case Op::MatrixTranslateRotateZYX:
+-                            lerp_vec3f(&tmp_vec3f, &old_op.matrix_translate_rotate_zyx.translation,
+-                                       &new_op.matrix_translate_rotate_zyx.translation);
+-                            interpolate_angles(&tmp_vec3s, &old_op.matrix_translate_rotate_zyx.rotation,
+-                                               &new_op.matrix_translate_rotate_zyx.rotation);
+-                            Matrix_TranslateRotateZYX(&tmp_vec3f, &tmp_vec3s);
++                        case Op::MatrixTranslateRotateZYX: {
++                            auto& o = old_op.matrix_translate_rotate_zyx;
++                            auto& n = new_op.matrix_translate_rotate_zyx;
++                            eval_on_identity(&tmp_mtxf,
++                                             [&] { Matrix_TranslateRotateZYX(&o.translation, &o.rotation); });
++                            eval_on_identity(&tmp_mtxf2,
++                                             [&] { Matrix_TranslateRotateZYX(&n.translation, &n.rotation); });
++                            interpolate_mtxf(&tmp_mtxf, &tmp_mtxf, &tmp_mtxf2);
++                            Matrix_Mult(&tmp_mtxf, kMtxModeApply);
+                             break;
++                        }
+ 
+-                        case Op::MatrixSetTranslateRotateYXZ:
+-                            interpolate_angles(&tmp_vec3s, &old_op.matrix_set_translate_rotate_yxz.rot,
+-                                               &new_op.matrix_set_translate_rotate_yxz.rot);
+-                            Matrix_SetTranslateRotateYXZ(lerp(old_op.matrix_set_translate_rotate_yxz.translateX,
+-                                                              new_op.matrix_set_translate_rotate_yxz.translateX),
+-                                                         lerp(old_op.matrix_set_translate_rotate_yxz.translateY,
+-                                                              new_op.matrix_set_translate_rotate_yxz.translateY),
+-                                                         lerp(old_op.matrix_set_translate_rotate_yxz.translateZ,
+-                                                              new_op.matrix_set_translate_rotate_yxz.translateZ),
+-                                                         &tmp_vec3s);
+-                            if (new_op.matrix_set_translate_rotate_yxz.has_mtx &&
+-                                old_op.matrix_set_translate_rotate_yxz.has_mtx) {
++                        case Op::MatrixSetTranslateRotateYXZ: {
++                            auto& o = old_op.matrix_set_translate_rotate_yxz;
++                            auto& n = new_op.matrix_set_translate_rotate_yxz;
++                            eval_on_identity(&tmp_mtxf, [&] {
++                                Matrix_SetTranslateRotateYXZ(o.translateX, o.translateY, o.translateZ, &o.rot);
++                            });
++                            eval_on_identity(&tmp_mtxf2, [&] {
++                                Matrix_SetTranslateRotateYXZ(n.translateX, n.translateY, n.translateZ, &n.rot);
++                            });
++                            interpolate_mtxf(&tmp_mtxf, &tmp_mtxf, &tmp_mtxf2);
++                            Matrix_Put(&tmp_mtxf);
++                            if (n.has_mtx && o.has_mtx) {
+                                 actor_mtx = *Matrix_GetCurrent();
+                             }
+                             break;
++                        }
+ 
+                         case Op::MatrixMtxFToMtx:
+                             interpolate_mtxf(new_replacement(new_op.matrix_mtxf_to_mtx.dest),
+@@ -443,6 +479,9 @@ struct InterpolateCtx {
+ 
+ unordered_map<Mtx*, MtxF> FrameInterpolation_Interpolate(float step) {
+     InterpolateCtx ctx;
++    if (previous_recording.camera_epoch != current_recording.camera_epoch) {
++        return ctx.mtx_replacements;
++    }
+     ctx.step = step;
+     ctx.w = 1.0f - step;
+     ctx.interpolate_branch(&previous_recording.root_path, &current_recording.root_path);
+@@ -454,12 +493,20 @@ void FrameInterpolation_StartRecord(void) {
+     current_recording = {};
+     current_path.clear();
+     current_path.push_back(&current_recording.root_path);
++    ++record_tick;
++    if ((record_tick % kActorTrackPruneTicks) == 0) {
++        // Forget actors not drawn for a while: their history can no longer match anything in the recordings.
++        for (auto it = actor_tracks.begin(); it != actor_tracks.end();) {
++            it = (record_tick - it->second.lastTick > kActorTrackPruneTicks) ? actor_tracks.erase(it) : std::next(it);
++        }
++    }
+     if (OTRGlobals::Instance->GetInterpolationFPS() != 20) {
+         is_recording = true;
+     }
+ }
+ 
+ void FrameInterpolation_StopRecord(void) {
++    current_recording.camera_epoch = camera_epoch;
+     previous_camera_epoch = camera_epoch;
+     is_recording = false;
+ }
+@@ -484,9 +531,57 @@ void FrameInterpolation_RecordCloseChild(void) {
+ }
+ 
+ void FrameInterpolation_DontInterpolateCamera(void) {
++    if (camera_epoch == previous_camera_epoch) {
++        ++stats.cameraCuts;
++    }
+     camera_epoch = previous_camera_epoch + 1;
+ }
+ 
++void FrameInterpolation_UpdateCameraCut(const void* view, const Vec3f* eye, const Vec3f* at, u32 structuralKey) {
++    // A view can be applied several times per tick: only its first application of the tick is a new sample.
++    CameraTrack& cam = camera_tracks[view];
++    if (cam.track.valid && cam.lastTick == record_tick) {
++        return;
++    }
++    cam.lastTick = record_tick;
++    const float e[3] = { eye->x, eye->y, eye->z };
++    const float a[3] = { at->x, at->y, at->z };
++    if (OotCameraTrack_Update(&cam.track, e, a, structuralKey)) {
++        FrameInterpolation_DontInterpolateCamera();
++    }
++}
++
++void FrameInterpolation_OnActorSpawn(const void* actor) {
++    ActorTrack& track = actor_tracks[actor];
++    ++track.epoch;
++    OotMotionTrack_Reset(&track.motion);
++    track.lastTick = record_tick;
++}
++
++int FrameInterpolation_GetActorEpoch(const void* actor, const Vec3f* worldPos) {
++    if (!is_recording) {
++        return 0;
++    }
++    ActorTrack& track = actor_tracks[actor];
++    if (track.lastTick != record_tick || !track.motion.valid) {
++        track.lastTick = record_tick;
++        const float pos[3] = { worldPos->x, worldPos->y, worldPos->z };
++        if (OotMotionTrack_Update(&track.motion, pos)) {
++            ++track.epoch;
++            ++stats.actorCuts;
++        }
++    }
++    return static_cast<int>(track.epoch);
++}
++
++void FrameInterpolation_GetStats(FrameInterpolationStats* out) {
++    *out = stats;
++}
++
++void FrameInterpolation_ResetStats(void) {
++    stats = {};
++}
++
+ int FrameInterpolation_GetCameraEpoch(void) {
+     return (int)camera_epoch;
+ }
+diff --git a/soh/soh/frame_interpolation.h b/soh/soh/frame_interpolation.h
+index 64c7197c..af0562e6 100644
+--- a/soh/soh/frame_interpolation.h
++++ b/soh/soh/frame_interpolation.h
+@@ -12,6 +12,34 @@ extern "C" {
+ 
+ #endif
+ 
++// Sub-frame interpolation health counters (cumulative until FrameInterpolation_ResetStats).
++typedef struct FrameInterpolationStats {
++    u64 interpolatedOps;     // recorded ops matched with the previous tick
++    u64 unmatchedChildren;   // subtrees without history (new actor/effect, cut): drawn at the new tick's pose
++    u64 slerpMatrices;       // matrices blended as translation/scale lerp + rotation slerp
++    u64 rotationSnaps;       // rotations of more than 90 degrees within one tick, shown at the new pose
++    u64 linearMatrices;      // matrices blended element-wise
++    u64 nonFiniteMatrices;   // NaN/Inf produced by interpolation (must stay 0)
++    u64 paperMatrices;       // interpolated affine matrices whose axis lengths deviate > 5% (shrunk mid-turn)
++    u64 jumpLerps;           // matrices interpolated across a translation step > 1000 units (ghost frames)
++    u64 cameraCuts;          // ticks whose camera was not interpolated (authored or detected cut)
++    u64 actorCuts;           // actor teleports detected
++    f32 maxScaleDeviation;   // worst relative axis-length error of an interpolated affine matrix
++} FrameInterpolationStats;
++
++void FrameInterpolation_GetStats(FrameInterpolationStats* out);
++
++void FrameInterpolation_ResetStats(void);
++
++// Camera cut detector, fed once per tick per view. structuralKey changes (scene, room, active camera, cutscene
++// camera shot) always cut; motion only cuts on a discontinuity, never on sustained fast movement.
++void FrameInterpolation_UpdateCameraCut(const void* view, const Vec3f* eye, const Vec3f* at, u32 structuralKey);
++
++// Actor interpolation identity: a new epoch on spawn (including slot reuse) and on a detected teleport.
++void FrameInterpolation_OnActorSpawn(const void* actor);
++
++int FrameInterpolation_GetActorEpoch(const void* actor, const Vec3f* worldPos);
++
+ void FrameInterpolation_StartRecord(void);
+ 
+ void FrameInterpolation_StopRecord(void);
 diff --git a/soh/src/code/graph.c b/soh/src/code/graph.c
-index 4190955a..20bd8b28 100644
+index 4190955a..decd815d 100644
 --- a/soh/src/code/graph.c
 +++ b/soh/src/code/graph.c
 @@ -10,6 +10,8 @@
@@ -447,7 +827,7 @@ index 4190955a..20bd8b28 100644
  
  #define GFXPOOL_HEAD_MAGIC 0x1234
  #define GFXPOOL_TAIL_MAGIC 0x5678
-@@ -470,24 +472,42 @@ static void RunFrame() {
+@@ -470,24 +472,45 @@ static void RunFrame() {
          uint64_t freq = GetFrequency();
  
          while (GameState_IsRunning(gGameState)) {
@@ -478,7 +858,10 @@ index 4190955a..20bd8b28 100644
 +            frameEndTicks = GetPerfCounter();
 +
 +            {
-+                double invFreqMs = (freq > 0) ? (1000.0 / (double)freq) : 0.0;
++                // RunFrame resumes at nextFrame on every frame after the first, skipping the initialisation of the
++                // locals above (freq included): the timer frequency is read here, where it is used.
++                const uint64_t timerFreq = GetFrequency();
++                double invFreqMs = (timerFreq > 0) ? (1000.0 / (double)timerFreq) : 0.0;
 +                double totalMs = (double)(frameEndTicks - frameStartTicks) * invFreqMs;
 +                double cpuSimMs = (double)(simEndTicks - simStartTicks) * invFreqMs;
 +                double gpuSubmitMs = (double)(frameEndTicks - gpuStartTicks) * invFreqMs;
@@ -495,7 +878,7 @@ index 4190955a..20bd8b28 100644
              runFrameContext.state = 1;
              ProcessSaveStateRequests();
              return;
-@@ -503,11 +523,11 @@ static void RunFrame() {
+@@ -503,11 +526,11 @@ static void RunFrame() {
      osSyncPrintf("グラフィックスレッド実行終了\n"); // "End of graphic thread execution"
  
      // Graph_Update(gfxCtxTest, gameStateTest);
@@ -596,6 +979,147 @@ index 1e709dc1..acda52c5 100644
      osSyncPrintf("ゼルダ共通データ初期化\n"); // "Zelda common data initalization"
      SaveContext_Init();
      gameState->running = false;
+diff --git a/soh/src/code/z_actor.c b/soh/src/code/z_actor.c
+index 77c5abce..0fc18d7d 100644
+--- a/soh/src/code/z_actor.c
++++ b/soh/src/code/z_actor.c
+@@ -1240,6 +1240,7 @@ void Actor_SetObjectDependency(PlayState* play, Actor* actor) {
+ }
+ 
+ void Actor_Init(Actor* actor, PlayState* play) {
++    FrameInterpolation_OnActorSpawn(actor);
+     Actor_SetWorldToHome(actor);
+     Actor_SetShapeRotToWorld(actor);
+     Actor_SetFocus(actor, 0.0f);
+@@ -2758,7 +2759,7 @@ void Actor_Draw(PlayState* play, Actor* actor) {
+ 
+     Fault_AddClient(&faultClient, Actor_FaultPrint, actor, "Actor_draw");
+ 
+-    FrameInterpolation_RecordOpenChild(actor, 0);
++    FrameInterpolation_RecordOpenChild(actor, FrameInterpolation_GetActorEpoch(actor, &actor->world.pos));
+     OPEN_DISPS(play->state.gfxCtx);
+ 
+     lights = LightContext_NewLights(&play->lightCtx, play->state.gfxCtx);
+@@ -2970,12 +2971,21 @@ s32 Actor_CullingVolumeTest(PlayState* play, Actor* actor, Vec3f* arg2, f32 arg3
+     return false;
+ }
+ 
++// Scenery is drawn beyond the vanilla distance without being updated: it has no AI, proximity trigger or
++// script that could notice the difference.
++static bool Ship_IsSceneryActor(Actor* actor) {
++    return actor->category == ACTORCAT_BG || actor->category == ACTORCAT_PROP || actor->category == ACTORCAT_DOOR ||
++           actor->category == ACTORCAT_CHEST;
++}
++
+ // #region SOH [Enhancements] Allows us to increase the draw and update distance independently,
+ // mostly a modified version of the function above and additional tweaks for some specfic actors
++// Widescreen (Hor+): the lateral band a wider than 4:3 view shows is treated exactly like the original 4:3 frame,
++// so an actor that is on screen updates and draws as it did on N64 (no enemy, shadow or prop popping at the
++// edges). The extended draw distance never updates anything: it only draws scenery, so AI, proximity triggers and
++// cutscene scripts run at the vanilla distance and the 20 Hz simulation is unchanged for everything off screen.
+ s32 Ship_CalcShouldDrawAndUpdate(PlayState* play, Actor* actor, Vec3f* projectedPos, f32 projectedW, bool* shouldDraw,
+                                  bool* shouldUpdate) {
+-    f32 clampedProjectedW;
+-
+     // Check if the actor passes its original/vanilla culling requirements
+     if (Actor_CullingVolumeTest(play, actor, projectedPos, projectedW)) {
+         *shouldUpdate = true;
+@@ -2988,54 +2998,53 @@ s32 Ship_CalcShouldDrawAndUpdate(PlayState* play, Actor* actor, Vec3f* projected
+         return false;
+     }
+ 
+-    s32 multiplier = CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1);
+-    multiplier = MAX(multiplier, 1);
+-
+-    // Some actors have a really short forward value, so we need to add to it before the multiplier to increase the
+-    // final strength of the forward culling
+-    f32 adder = (actor->uncullZoneForward < 500) ? 1000.0f : 0.0f;
+-
+-    if ((projectedPos->z > -actor->uncullZoneScale) &&
+-        (projectedPos->z < (((actor->uncullZoneForward + adder) * multiplier) + actor->uncullZoneScale))) {
+-        clampedProjectedW = (projectedW < 1.0f) ? 1.0f : 1.0f / projectedW;
++    const f32 invW = (projectedW < 1.0f) ? 1.0f : 1.0f / projectedW;
++    const f32 lateralScale = CVarGetInteger(CVAR_ENHANCEMENT("WidescreenActorCulling"), 0)
++                                 ? MAX(OTRGetAspectRatio() / (4.0f / 3.0f), 1.0f)
++                                 : 1.0f;
++    const bool onScreen = (((fabsf(projectedPos->x) - actor->uncullZoneScale) * (invW / lateralScale)) < 1.0f) &&
++                          (((projectedPos->y + actor->uncullZoneDownward) * invW) > -1.0f) &&
++                          (((projectedPos->y - actor->uncullZoneScale) * invW) < 1.0f);
++    if (!onScreen || (projectedPos->z <= -actor->uncullZoneScale)) {
++        return false;
++    }
+ 
+-        f32 ratioAdjusted = 1.0f;
++    if (projectedPos->z < (actor->uncullZoneForward + actor->uncullZoneScale)) {
++        if (CVarGetInteger(CVAR_ENHANCEMENT("ExtendedCullingExcludeGlitchActors"), 0)) {
++            // These actors are safe to draw without impacting glitches
++            if ((actor->id == ACTOR_OBJ_BOMBIWA || actor->id == ACTOR_OBJ_HAMISHI ||
++                 actor->id == ACTOR_EN_ISHI) || // Boulders (hookshot through collision)
++                actor->id == ACTOR_EN_GS ||     // Gossip stones (text delay)
++                actor->id == ACTOR_EN_GE1 ||    // White gerudos (gate clip/archery room transition)
++                actor->id == ACTOR_EN_KZ ||     // King Zora (unfreeze glitch)
++                actor->id == ACTOR_EN_DU ||     // Darunia (Fire temple BK skip)
++                actor->id == ACTOR_DOOR_WARP1   // Blue warps (wrong warps)
++            ) {
++                *shouldDraw = true;
++                return true;
++            }
+ 
+-        if (CVarGetInteger(CVAR_ENHANCEMENT("WidescreenActorCulling"), 0)) {
+-            f32 originalAspectRatio = 4.0f / 3.0f;
+-            f32 currentAspectRatio = OTRGetAspectRatio();
+-            ratioAdjusted = MAX(currentAspectRatio / originalAspectRatio, 1.0f);
++            // Skip these actors entirely as their draw funcs impacts glitches
++            if ((actor->id == ACTOR_EN_SW &&
++                 (((actor->params & 0xE000) >> 0xD) == 1 ||
++                  ((actor->params & 0xE000) >> 0xD) == 2)) // Gold Skulltulas (hitbox at 0,0)
++            ) {
++                return false;
++            }
+         }
+ 
+-        if ((((fabsf(projectedPos->x) - actor->uncullZoneScale) * (clampedProjectedW / ratioAdjusted)) < 1.0f) &&
+-            (((projectedPos->y + actor->uncullZoneDownward) * clampedProjectedW) > -1.0f) &&
+-            (((projectedPos->y - actor->uncullZoneScale) * clampedProjectedW) < 1.0f)) {
+-
+-            if (CVarGetInteger(CVAR_ENHANCEMENT("ExtendedCullingExcludeGlitchActors"), 0)) {
+-                // These actors are safe to draw without impacting glitches
+-                if ((actor->id == ACTOR_OBJ_BOMBIWA || actor->id == ACTOR_OBJ_HAMISHI ||
+-                     actor->id == ACTOR_EN_ISHI) || // Boulders (hookshot through collision)
+-                    actor->id == ACTOR_EN_GS ||     // Gossip stones (text delay)
+-                    actor->id == ACTOR_EN_GE1 ||    // White gerudos (gate clip/archery room transition)
+-                    actor->id == ACTOR_EN_KZ ||     // King Zora (unfreeze glitch)
+-                    actor->id == ACTOR_EN_DU ||     // Darunia (Fire temple BK skip)
+-                    actor->id == ACTOR_DOOR_WARP1   // Blue warps (wrong warps)
+-                ) {
+-                    *shouldDraw = true;
+-                    return true;
+-                }
+-
+-                // Skip these actors entirely as their draw funcs impacts glitches
+-                if ((actor->id == ACTOR_EN_SW &&
+-                     (((actor->params & 0xE000) >> 0xD) == 1 ||
+-                      ((actor->params & 0xE000) >> 0xD) == 2)) // Gold Skulltulas (hitbox at 0,0)
+-                ) {
+-                    return false;
+-                }
+-            }
++        *shouldDraw = true;
++        *shouldUpdate = true;
++        return true;
++    }
+ 
++    const s32 multiplier = MAX(CVarGetInteger(CVAR_ENHANCEMENT("DisableDrawDistance"), 1), 1);
++    if (multiplier > 1 && Ship_IsSceneryActor(actor)) {
++        // Some actors have a really short forward value, so we need to add to it before the multiplier to increase
++        // the final strength of the forward culling
++        const f32 adder = (actor->uncullZoneForward < 500) ? 1000.0f : 0.0f;
++        if (projectedPos->z < (((actor->uncullZoneForward + adder) * multiplier) + actor->uncullZoneScale)) {
+             *shouldDraw = true;
+-            *shouldUpdate = true;
+             return true;
+         }
+     }
 diff --git a/soh/src/code/z_kaleido_scope_call.c b/soh/src/code/z_kaleido_scope_call.c
 index b685fa0a..63e8f297 100644
 --- a/soh/src/code/z_kaleido_scope_call.c
@@ -676,18 +1200,27 @@ index b685fa0a..63e8f297 100644
                  sKaleidoScopeDrawFunc(play);
              }
 diff --git a/soh/src/code/z_play.c b/soh/src/code/z_play.c
-index 729edd0e..ec60dfdd 100644
+index 729edd0e..409e2721 100644
 --- a/soh/src/code/z_play.c
 +++ b/soh/src/code/z_play.c
-@@ -13,6 +13,7 @@
+@@ -13,6 +13,8 @@
  #include "soh/ResourceManagerHelpers.h"
  #include "soh/SaveManager.h"
  #include "soh/framebuffer_effects.h"
 +#include "testing/ModTestHarness.h"
++#include <libultraship/bridge/aspectbridge.h>
  
  #include <time.h>
  #include <assert.h>
-@@ -637,6 +638,8 @@ void Play_Init(GameState* thisx) {
+@@ -198,6 +200,7 @@ void Play_Destroy(GameState* thisx) {
+     PlayState* play = (PlayState*)thisx;
+     Player* player = GET_PLAYER(play);
+ 
++    GfxSetForcedAspectRatio(0.0f);
+     GameInteractor_ExecuteOnPlayDestroy();
+ 
+     play->state.gfxCtx->callback = NULL;
+@@ -637,6 +640,8 @@ void Play_Init(GameState* thisx) {
      gSaveContext.ship.stats.roomNum = gPlayState->roomCtx.curRoom.num;
      // #endregion
  
@@ -696,7 +1229,7 @@ index 729edd0e..ec60dfdd 100644
  #if 0
      if (R_USE_DEBUG_CUTSCENE) {
          static u64 sDebugCutsceneScriptBuf[0xA00];
-@@ -1286,7 +1289,34 @@ skip:
+@@ -1286,7 +1291,34 @@ skip:
  
  void Play_DrawOverlayElements(PlayState* play) {
      if ((play->pauseCtx.state != 0) || (play->pauseCtx.debugState != 0)) {
@@ -731,7 +1264,7 @@ index 729edd0e..ec60dfdd 100644
      }
  
      if (gSaveContext.gameMode == GAMEMODE_NORMAL) {
-@@ -1305,25 +1335,6 @@ void Play_Draw(PlayState* play) {
+@@ -1305,27 +1337,16 @@ void Play_Draw(PlayState* play) {
      Lights* sp228;
      Vec3f sp21C;
  
@@ -756,8 +1289,18 @@ index 729edd0e..ec60dfdd 100644
 -
      OPEN_DISPS(gfxCtx);
  
++    // Rooms drawn on a pre-rendered 4:3 background (mesh type 1: Market, alleys, shops) are pillarboxed: a wider
++    // view would show 3D geometry past the edges of the picture. Everything else keeps the window's Hor+ view.
++    GfxSetForcedAspectRatio((CVarGetInteger(CVAR_ENHANCEMENT("PrerenderedPillarbox"), 1) &&
++                                play->roomCtx.curRoom.meshHeader != NULL &&
++                                play->roomCtx.curRoom.meshHeader->base.type == 1)
++                                   ? (4.0f / 3.0f)
++                                   : 0.0f);
++
      gSegments[4] = VIRTUAL_TO_PHYSICAL(play->objectCtx.status[play->objectCtx.mainKeepIndex].segment);
-@@ -1428,29 +1439,11 @@ void Play_Draw(PlayState* play) {
+     gSegments[5] = VIRTUAL_TO_PHYSICAL(play->objectCtx.status[play->objectCtx.subKeepIndex].segment);
+     gSegments[2] = VIRTUAL_TO_PHYSICAL(play->sceneSegment);
+@@ -1428,29 +1449,11 @@ void Play_Draw(PlayState* play) {
  
          PreRender_SetValues(&play->pauseBgPreRender, SCREEN_WIDTH, SCREEN_HEIGHT, gfxCtx->curFrameBuffer, gZBuffer);
  
@@ -789,7 +1332,7 @@ index 729edd0e..ec60dfdd 100644
  
          if ((HREG(80) != 10) || (HREG(83) != 0)) {
              if (play->skyboxId && (play->skyboxId != SKYBOX_UNSET_1D) && !play->envCtx.skyboxDisabled) {
-@@ -1560,36 +1553,14 @@ void Play_Draw(PlayState* play) {
+@@ -1560,36 +1563,14 @@ void Play_Draw(PlayState* play) {
              DebugDisplay_DrawObjects(play);
          }
  
@@ -828,7 +1371,7 @@ index 729edd0e..ec60dfdd 100644
              OVERLAY_DISP = gfxP;
              play->unk_121C7 = 2;
              SREG(33) |= 1;
-@@ -1679,6 +1650,7 @@ void Play_Main(GameState* thisx) {
+@@ -1679,6 +1660,7 @@ void Play_Main(GameState* thisx) {
  
      if ((HREG(80) != 10) || (HREG(81) != 0)) {
          Play_Update(play);
@@ -836,6 +1379,185 @@ index 729edd0e..ec60dfdd 100644
      }
  
      PLAY_LOG(4583);
+diff --git a/soh/src/code/z_scene_table.c b/soh/src/code/z_scene_table.c
+index b48e5935..ee3d9e6e 100644
+--- a/soh/src/code/z_scene_table.c
++++ b/soh/src/code/z_scene_table.c
+@@ -825,21 +825,17 @@ void func_8009CC00(PlayState* play) {
+     CLOSE_DISPS(play->state.gfxCtx);
+ }
+ 
++// Scrolls like Gfx_TwoTexScrollEx: each tick's tile offsets are interpolated from (x, y) to (x + step, y + step) at
++// the presented frame rate instead of jumping once per 20 Hz tick.
+ Gfx* Gfx_TwoTexScrollPrimColor(GraphicsContext* gfxCtx, s32 tile1, u32 x1, u32 y1, s32 width1, s32 height1, s32 tile2,
+-                               u32 x2, u32 y2, s32 width2, s32 height2, s32 r, s32 g, s32 b, s32 a) {
+-    Gfx* displayList = Graph_Alloc(gfxCtx, 10 * sizeof(Gfx));
++                               u32 x2, u32 y2, s32 width2, s32 height2, s32 xStep1, s32 yStep1, s32 xStep2, s32 yStep2,
++                               s32 r, s32 g, s32 b, s32 a) {
++    Gfx* displayList = Graph_Alloc(gfxCtx, 3 * sizeof(Gfx));
+ 
+-    x1 %= 2048;
+-    y1 %= 2048;
+-    x2 %= 2048;
+-    y2 %= 2048;
+-
+-    gDPTileSync(displayList);
+-    gDPSetTileSize(displayList + 1, tile1, x1, y1, (x1 + ((width1 - 1) << 2)), (y1 + ((height1 - 1) << 2)));
+-    gDPTileSync(displayList + 2);
+-    gDPSetTileSize(displayList + 3, tile2, x2, y2, (x2 + ((width2 - 1) << 2)), (y2 + ((height2 - 1) << 2)));
+-    gDPSetPrimColor(displayList + 4, 0, 0, r, g, b, a);
+-    gSPEndDisplayList(displayList + 5);
++    gDPSetPrimColor(displayList, 0, 0, r, g, b, a);
++    gSPDisplayList(displayList + 1, Gfx_TwoTexScrollEx(gfxCtx, tile1, x1, y1, width1, height1, tile2, x2, y2, width2,
++                                                       height2, xStep1, yStep1, xStep2, yStep2));
++    gSPEndDisplayList(displayList + 2);
+ 
+     return displayList;
+ }
+@@ -853,8 +849,8 @@ void func_8009CF84(PlayState* play) {
+     gameplayFrames = play->gameplayFrames;
+     gSPSegment(POLY_XLU_DISP++, 0x08,
+                Gfx_TwoTexScrollPrimColor(play->state.gfxCtx, 0, 127 - gameplayFrames % 128, (gameplayFrames * 1) % 128,
+-                                         32, 32, 1, gameplayFrames % 128, (gameplayFrames * 1) % 128, 32, 32, 255, 255,
+-                                         255, play->roomCtx.unk_74[0] + 127));
++                                         32, 32, 1, gameplayFrames % 128, (gameplayFrames * 1) % 128, 32, 32, -1, 1, 1,
++                                         1, 255, 255, 255, play->roomCtx.unk_74[0] + 127));
+ 
+     gDPPipeSync(POLY_OPA_DISP++);
+     gDPSetEnvColor(POLY_OPA_DISP++, 128, 128, 128, 128);
+diff --git a/soh/src/code/z_view.c b/soh/src/code/z_view.c
+index 2057ea7e..19463fe7 100644
+--- a/soh/src/code/z_view.c
++++ b/soh/src/code/z_view.c
+@@ -7,6 +7,27 @@
+ 
+ #include "soh/frame_interpolation.h"
+ 
++extern PlayState* gPlayState;
++
++// Identity of what the camera is showing; any change is a hard cut for sub-frame interpolation.
++static u32 View_CameraStructuralKey(void) {
++    if (gPlayState == NULL) {
++        return 0;
++    }
++    const u32 parts[5] = {
++        (u32)gPlayState->sceneNum,
++        (u32)(u8)gPlayState->roomCtx.curRoom.num,
++        (u32)gPlayState->activeCamera,
++        (u32)(gPlayState->csCtx.state != CS_STATE_IDLE),
++        (u32)(uintptr_t)gPlayState->csCtx.cameraPosition,
++    };
++    u32 key = 2166136261u;
++    for (s32 i = 0; i < 5; i++) {
++        key = (key ^ parts[i]) * 16777619u;
++    }
++    return key;
++}
++
+ vu32 D_8012ABF0 = true;
+ 
+ void View_ViewportToVp(Vp* dest, Viewport* src) {
+@@ -284,10 +305,6 @@ void func_800AAA50(View* view, s32 arg1) {
+     }
+ }
+ 
+-static float sqr(float a) {
+-    return a * a;
+-}
+-
+ s32 func_800AAA9C(View* view) {
+     f32 aspect;
+     s32 width;
+@@ -336,70 +353,11 @@ s32 func_800AAA9C(View* view) {
+     guLookAtF(viewingF.mf, view->eye.x, view->eye.y, view->eye.z, view->lookAt.x, view->lookAt.y, view->lookAt.z,
+               view->up.x, view->up.y, view->up.z);
+ 
+-    // Some heuristics to identify instant camera movements and skip interpolation in that case
+-
+-    static View old_view;
+-
+-    float dirx = view->eye.x - view->lookAt.x;
+-    float diry = view->eye.y - view->lookAt.y;
+-    float dirz = view->eye.z - view->lookAt.z;
+-    float dir_dist = sqrtf(sqr(dirx) + sqr(diry) + sqr(dirz));
+-    dirx /= dir_dist;
+-    diry /= dir_dist;
+-    dirz /= dir_dist;
+-
+-    float odirx = old_view.eye.x - old_view.lookAt.x;
+-    float odiry = old_view.eye.y - old_view.lookAt.y;
+-    float odirz = old_view.eye.z - old_view.lookAt.z;
+-    float odir_dist = sqrtf(sqr(odirx) + sqr(odiry) + sqr(odirz));
+-    odirx /= odir_dist;
+-    odiry /= odir_dist;
+-    odirz /= odir_dist;
+-
+-    float eye_dist = sqrtf(sqr(view->eye.x - old_view.eye.x) + sqr(view->eye.y - old_view.eye.y) +
+-                           sqr(view->eye.z - old_view.eye.z));
+-    float look_dist = sqrtf(sqr(view->lookAt.x - old_view.lookAt.x) + sqr(view->lookAt.y - old_view.lookAt.y) +
+-                            sqr(view->lookAt.z - old_view.lookAt.z));
+-    float up_dist =
+-        sqrtf(sqr(view->up.x - old_view.up.x) + sqr(view->up.y - old_view.up.y) + sqr(view->up.z - old_view.up.z));
+-    float d_dist = sqrtf(sqr(dirx - odirx) + sqr(diry - odiry) + sqr(dirz - odirz));
+-
+-    bool dont_interpolate = false;
+-
+-    if (up_dist < 0.01 && d_dist < 0.01) {
+-        if (eye_dist + look_dist > 300) {
+-            dont_interpolate = true;
+-        }
+-    } else {
+-        if (eye_dist >= 400) {
+-            dont_interpolate = true;
+-        }
+-        if (look_dist >= 100) {
+-            dont_interpolate = true;
+-        }
+-        if (up_dist >= 1.50f) {
+-            dont_interpolate = true;
+-        }
+-        if (d_dist >= 1.414f && look_dist >= 15) {
+-            dont_interpolate = true;
+-        }
+-        if (d_dist >= 1.414f && up_dist >= 0.31f && look_dist >= 1 && eye_dist >= 300) {
+-            dont_interpolate = true;
+-        }
+-        if (d_dist >= 0.5f && up_dist >= 0.31f && look_dist >= 3 && eye_dist >= 170) {
+-            dont_interpolate = true;
+-        }
+-        if (look_dist >= 52 && eye_dist >= 52) {
+-            dont_interpolate = true;
+-        }
+-        if (look_dist >= 30 && eye_dist >= 90) {
+-            dont_interpolate = true;
+-        }
+-    }
+-
+-    // Ignore camera heuristics when paused as the camera moves a lot in Kaleido, allowing it to be interpolate
+-    if (dont_interpolate && R_PAUSE_MENU_MODE == 0) {
+-        FrameInterpolation_DontInterpolateCamera();
++    // Camera cut detection: discontinuities of eye/target/look direction and structural changes (scene, room,
++    // active camera, cutscene camera shot) restart interpolation; sustained fast motion never does.
++    // Paused Kaleido camera moves are always interpolated.
++    if (R_PAUSE_MENU_MODE == 0) {
++        FrameInterpolation_UpdateCameraCut(view, &view->eye, &view->lookAt, View_CameraStructuralKey());
+     }
+ 
+     FrameInterpolation_RecordOpenChild(NULL, FrameInterpolation_GetCameraEpoch());
+@@ -455,13 +413,6 @@ s32 func_800AAA9C(View* view) {
+ 
+     view->viewing = *viewing;
+ 
+-    /*if (eye_dist > 1 || look_dist > 1 || abs(up_dist) > 0.1 || abs(d_dist) > 0.1)
+-        printf("%d %f %f %f, %f %f %f, %f %f %f, %f %f %f %f %d\n", (int)view->fovy, view->eye.x, view->eye.y,
+-       view->eye.z, view->lookAt.x, view->lookAt.y, view->lookAt.z, view->up.x, view->up.y, view->up.z, eye_dist,
+-       look_dist, up_dist, d_dist, dont_interpolate);*/
+-
+-    old_view = *view;
+-
+     if (QREG(88) & 2) {
+         s32 i;
+         MtxF mf;
 diff --git a/soh/src/overlays/misc/ovl_kaleido_scope/z_kaleido_scope_PAL.c b/soh/src/overlays/misc/ovl_kaleido_scope/z_kaleido_scope_PAL.c
 index 5ccfb91a..559230a8 100644
 --- a/soh/src/overlays/misc/ovl_kaleido_scope/z_kaleido_scope_PAL.c

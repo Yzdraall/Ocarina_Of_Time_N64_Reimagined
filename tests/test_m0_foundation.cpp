@@ -65,6 +65,15 @@ bool TestCliParser() {
         std::fprintf(stderr, "[M0] CLI parser validation failed\n");
         return false;
     }
+
+    const char* argvInterp[] = { "soh.exe", "--mod-test=m3", "--interp-fps=120" };
+    const ModTestArgs interp = ParseModTestArgs(3, argvInterp);
+    const char* argvBadInterp[] = { "soh.exe", "--mod-test=m3", "--interp-fps=75" };
+    if (!interp.IsOk() || interp.suite != ModTestSuite::M3 || interp.interpFps != 120 || parsed.interpFps != 0 ||
+        ParseModTestArgs(3, argvBadInterp).IsOk()) {
+        std::fprintf(stderr, "[M0] CLI parser --interp-fps validation failed\n");
+        return false;
+    }
     std::printf("[M0] CLI parser check PASSED\n");
     return true;
 }

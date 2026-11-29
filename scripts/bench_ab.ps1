@@ -13,7 +13,10 @@ param(
     # avg/p99 frame time; the cpu_sim/gpu_submit split moves with driver wait placement, hence a wider band.
     [string]$GateBaseline = '',
     [double]$FrameTolerancePct = 5.0,
-    [double]$SplitTolerancePct = 10.0
+    [double]$SplitTolerancePct = 10.0,
+    # Optional engine settings forced for every run of every candidate, e.g. to compare binaries with identical
+    # settings when one of them ships different defaults: 'gEnhancements.DisableLOD=0,gEnhancements.Foo=1'.
+    [string]$ConfigCVars = ''
 )
 
 # Interleaved A/B benchmark: runs every binary with the same --mod-test=m1 measurement path
@@ -28,6 +31,28 @@ $baselineJson = Join-Path $repoRoot 'benchmarks\m1_baseline.json'
 $backup = Join-Path ([IO.Path]::GetTempPath()) 'oot_m1_baseline.bench_ab.backup.json'
 $hadBaseline = Test-Path -LiteralPath $baselineJson
 if ($hadBaseline) { Copy-Item -LiteralPath $baselineJson -Destination $backup -Force }
+
+# The engine saves its settings on exit: every run starts from the same configuration file, so defaults
+# registered by one binary never leak into another's run.
+$config = Join-Path $repoRoot 'runtime_assets\shipofharkinian.json'
+$configBackup = Join-Path ([IO.Path]::GetTempPath()) 'oot_bench_ab.shipofharkinian.json'
+Copy-Item -LiteralPath $config -Destination $configBackup -Force
+function Reset-EngineConfig {
+    Copy-Item -LiteralPath $configBackup -Destination $config -Force
+    if ([string]::IsNullOrWhiteSpace($ConfigCVars)) { return }
+    $cfg = Get-Content -LiteralPath $config -Raw | ConvertFrom-Json
+    foreach ($pair in $ConfigCVars.Split(',')) {
+        $kv = $pair.Split('=', 2)
+        $node = $cfg.CVars
+        $path = $kv[0].Trim().Split('.')
+        for ($i = 0; $i -lt $path.Count - 1; $i++) {
+            if ($null -eq $node.($path[$i])) { $node | Add-Member -NotePropertyName $path[$i] -NotePropertyValue ([pscustomobject]@{}) }
+            $node = $node.($path[$i])
+        }
+        $node | Add-Member -NotePropertyName $path[-1] -NotePropertyValue ([int]$kv[1]) -Force
+    }
+    $cfg | ConvertTo-Json -Depth 32 | Set-Content -LiteralPath $config -Encoding UTF8
+}
 
 if ([string]::IsNullOrWhiteSpace($OutCsv)) {
     $OutCsv = Join-Path $repoRoot ('benchmarks\bench_ab_{0}.csv' -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
@@ -63,6 +88,7 @@ try {
             }
             $capDir = Join-Path $CaptureRoot "$label\round$round"
             if (Test-Path -LiteralPath $baselineJson) { Remove-Item -LiteralPath $baselineJson -Force }
+            Reset-EngineConfig
             foreach ($p in $envPairs) { [Environment]::SetEnvironmentVariable($p[0], $p[1], 'Process') }
             try {
                 $null = & $exe --mod-test=m1 --headless-bench "--capture-dir=$capDir" 2>&1 | ForEach-Object { $_ }
@@ -89,6 +115,7 @@ try {
     }
 } finally {
     if ($hadBaseline) { Copy-Item -LiteralPath $backup -Destination $baselineJson -Force }
+    Copy-Item -LiteralPath $configBackup -Destination $config -Force
 }
 
 $rows | Export-Csv -LiteralPath $OutCsv -NoTypeInformation -Encoding UTF8

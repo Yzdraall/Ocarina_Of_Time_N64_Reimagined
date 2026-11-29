@@ -25,8 +25,92 @@ index d5215c2..d3c324e 100644
  };
  
  std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures& cc_features,
+diff --git a/include/libultraship/bridge/aspectbridge.h b/include/libultraship/bridge/aspectbridge.h
+new file mode 100644
+index 0000000..4a00a14
+--- /dev/null
++++ b/include/libultraship/bridge/aspectbridge.h
+@@ -0,0 +1,21 @@
++#pragma once
++
++#include "ship/Api.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/**
++ * @brief Pillarboxes the game image to a fixed width/height ratio; 0 restores the window's own ratio.
++ * Used for scenes drawn on a fixed 4:3 pre-rendered background, which must be neither stretched nor extended.
++ * Everything sized from the game framebuffer (widescreen projection, HUD anchoring, culling) follows it.
++ */
++API_EXPORT void GfxSetForcedAspectRatio(float aspectRatio);
++
++/** @brief Returns the ratio set by GfxSetForcedAspectRatio (0 when none). */
++API_EXPORT float GfxGetForcedAspectRatio(void);
++
++#ifdef __cplusplus
++};
++#endif
+diff --git a/src/fast/Fast3dGui.cpp b/src/fast/Fast3dGui.cpp
+index 237a502..05b68fd 100644
+--- a/src/fast/Fast3dGui.cpp
++++ b/src/fast/Fast3dGui.cpp
+@@ -1,5 +1,8 @@
+ #include "fast/Fast3dGui.h"
+ 
++#include <algorithm>
++
++#include "libultraship/bridge/aspectbridge.h"
+ #include "fast/Fast3dWindow.h"
+ #include "ship/Context.h"
+ #include "ship/config/ConsoleVariable.h"
+@@ -39,6 +42,18 @@ IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARA
+ 
+ namespace Fast {
+ 
++namespace {
++
++// The forced aspect ratio (pillarbox) applies unless N64 mode or the advanced resolution options already choose
++// the game image shape themselves.
++bool UsesForcedAspectRatio() {
++    const auto cvars = Ship::Context::GetRawInstance()->GetConsoleVariables();
++    return GfxGetForcedAspectRatio() > 0.0f && cvars->GetInteger(CVAR_LOW_RES_MODE, 0) != 1 &&
++           !cvars->GetInteger(CVAR_PREFIX_ADVANCED_RESOLUTION ".Enabled", 0);
++}
++
++} // namespace
++
+ Fast3dGui::Fast3dGui() : Ship::Gui() {
+ }
+ 
+@@ -356,6 +371,13 @@ void Fast3dGui::CalculateGameViewport() {
+         }
+     }
+ 
++    if (UsesForcedAspectRatio()) {
++        const float forced = GfxGetForcedAspectRatio();
++        if ((float)interpreter->mCurDimensions.width > (float)interpreter->mCurDimensions.height * forced) {
++            interpreter->mCurDimensions.width = (uint32_t)((float)interpreter->mCurDimensions.height * forced);
++        }
++    }
++
+     ImGui::End();
+ }
+ 
+@@ -413,6 +435,10 @@ void Fast3dGui::DrawGame() {
+             size = ImVec2(float(interpreter->mCurDimensions.width) * factor,
+                           float(interpreter->mCurDimensions.height) * factor);
+         }
++    } else if (UsesForcedAspectRatio()) {
++        const float sw = std::min(size.x, size.y * GfxGetForcedAspectRatio());
++        pos = ImVec2(floor(size.x / 2.0f - sw / 2.0f), 0);
++        size = ImVec2(sw, size.y);
+     }
+     uintptr_t fb = Ship::Context::GetRawInstance()->GetWindow()->GetGfxFrameBuffer();
+     if (fb) {
 diff --git a/src/fast/backends/gfx_direct3d11.cpp b/src/fast/backends/gfx_direct3d11.cpp
-index b986332..fa37157 100644
+index b986332..5fe8c47 100644
 --- a/src/fast/backends/gfx_direct3d11.cpp
 +++ b/src/fast/backends/gfx_direct3d11.cpp
 @@ -43,6 +43,8 @@
@@ -181,19 +265,20 @@ index b986332..fa37157 100644
  }
  
  void GfxRenderingAPIDX11::OnResize() {
-@@ -832,6 +824,11 @@ void GfxRenderingAPIDX11::StartFrame() {
+@@ -832,6 +824,12 @@ void GfxRenderingAPIDX11::StartFrame() {
  }
  
  void GfxRenderingAPIDX11::EndFrame() {
++    // While a capture is requested every presented frame replaces the previous one, so the capture consumed after
++    // a game tick is that tick's last interpolated frame (t = 1, the simulated pose) at any frame rate.
 +    if (mFrameCaptureRequested) {
 +        mFrameCaptureReady = CaptureFramebufferRGBA8(mCapturedFrameW, mCapturedFrameH, mCapturedFrameRgba);
-+        mFrameCaptureRequested = false;
 +    }
 +    oot::gpu::ShaderDiskCache::Instance().FlushToDiskIfIdle();
      mContext->Flush();
  }
  
-@@ -1239,6 +1236,97 @@ void GfxRenderingAPIDX11::SetSrgbMode() {
+@@ -1239,6 +1237,98 @@ void GfxRenderingAPIDX11::SetSrgbMode() {
      mSrgbMode = true;
  }
  
@@ -213,6 +298,7 @@ index b986332..fa37157 100644
 +    mCapturedFrameW = 0;
 +    mCapturedFrameH = 0;
 +    mFrameCaptureReady = false;
++    mFrameCaptureRequested = false;
 +    return !outRgba.empty();
 +}
 +
@@ -404,6 +490,30 @@ index 730b6f2..e287ef3 100644
      mRdp->other_mode_h = h;
      mRdp->other_mode_l = l;
  }
+diff --git a/src/libultraship/bridge/aspectbridge.cpp b/src/libultraship/bridge/aspectbridge.cpp
+new file mode 100644
+index 0000000..7455f65
+--- /dev/null
++++ b/src/libultraship/bridge/aspectbridge.cpp
+@@ -0,0 +1,18 @@
++#include "libultraship/bridge/aspectbridge.h"
++
++#include <atomic>
++
++namespace {
++std::atomic<float> sForcedAspectRatio{ 0.0f };
++}
++
++extern "C" {
++
++void GfxSetForcedAspectRatio(float aspectRatio) {
++    sForcedAspectRatio.store(aspectRatio > 0.0f ? aspectRatio : 0.0f, std::memory_order_relaxed);
++}
++
++float GfxGetForcedAspectRatio(void) {
++    return sForcedAspectRatio.load(std::memory_order_relaxed);
++}
++}
 diff --git a/src/ship/Context.cpp b/src/ship/Context.cpp
 index 28a211f..ce5f76e 100644
 --- a/src/ship/Context.cpp

@@ -309,7 +309,157 @@
     },
     "M3": {
       "name": "Interpolation Haute Fréquence & Widescreen Géométrique (--mod-test=m3)",
-      "status": "IN_PROGRESS"
+      "status": "VALIDATED",
+      "revision": "feat(m3)",
+      "profile_tested": "Profile_Perf",
+      "frames_per_scene": 300,
+      "r_update_rate_20hz_invariant": true,
+      "measurement_base": "non-LTCG builds on both sides; graph.c timer fix (uninitialized timer frequency after RunFrame resume)",
+      "interpolation": {
+        "rigid_matrices": "decompose + quaternion SLERP (shortest arc), snap above 90 deg, linear fallback for non-affine",
+        "euler_ops": "evaluated on identity with engine matrix code, blended as rigid transforms; replay error 2.4e-07",
+        "cut_detector": "camera (eye jump, look turn, structural key) + per-actor epoch (Actor_Init, position jump); whole tick uninterpolated on a camera cut",
+        "uv_scroll": "Gfx_TexScrollEx (33) and Gfx_TwoTexScrollEx (275) already unwrapped; Gfx_TwoTexScrollPrimColor now interpolated",
+        "final_subframe_identical_to_20hz": "18/18 captures (60/120/240 Hz, one process per rate)"
+      },
+      "widescreen": {
+        "hor_plus_culling_default": true,
+        "draw_distance_multiplier": 2,
+        "scenery_only_beyond_vanilla_depth": true,
+        "force_hd_models": "profile.forceHighLodModels",
+        "prerendered_pillarbox": "4:3 centered, tested on Back Alley (scene 30)",
+        "hud": "SoH edge anchoring, verified by captures"
+      },
+      "before_vs_after": {
+        "teleport": {
+          "before": {
+            "interpolated_ops": 50235,
+            "unmatched_children": 1155,
+            "slerp_matrices": 0,
+            "rotation_snaps": 15,
+            "linear_matrices": 11170,
+            "non_finite_matrices": 0,
+            "paper_matrices": 83,
+            "max_scale_deviation": 0.74054,
+            "jump_lerps": 5,
+            "camera_cuts": 2,
+            "actor_cuts": 0
+          },
+          "after": {
+            "interpolated_ops": 40140,
+            "unmatched_children": 770,
+            "slerp_matrices": 14690,
+            "rotation_snaps": 10,
+            "linear_matrices": 1400,
+            "non_finite_matrices": 0,
+            "paper_matrices": 0,
+            "max_scale_deviation": 3.49256e-07,
+            "jump_lerps": 0,
+            "camera_cuts": 2,
+            "actor_cuts": 1
+          }
+        },
+        "scene_change": {
+          "before": {
+            "interpolated_ops": 13380,
+            "unmatched_children": 90,
+            "slerp_matrices": 0,
+            "rotation_snaps": 15,
+            "linear_matrices": 3230,
+            "non_finite_matrices": 0,
+            "paper_matrices": 98,
+            "max_scale_deviation": 0.74054,
+            "jump_lerps": 5,
+            "camera_cuts": 2,
+            "actor_cuts": 0
+          },
+          "after": {
+            "interpolated_ops": 11585,
+            "unmatched_children": 35,
+            "slerp_matrices": 4910,
+            "rotation_snaps": 0,
+            "linear_matrices": 280,
+            "non_finite_matrices": 0,
+            "paper_matrices": 0,
+            "max_scale_deviation": 4.65714e-07,
+            "jump_lerps": 0,
+            "camera_cuts": 2,
+            "actor_cuts": 0
+          }
+        },
+        "edge_actors_drawn": {
+          "before": {
+            "1280x720": "20/80",
+            "1680x720": "20/180"
+          },
+          "after": {
+            "1280x720": "180/180",
+            "1680x720": "340/340"
+          }
+        },
+        "prerendered_capture_aspect": {
+          "before": 1.597,
+          "after": 1.333
+        }
+      },
+      "frame_cost_by_rate": [
+        {
+          "interpolation_fps": 20,
+          "subframes_per_tick": 1,
+          "avg_tick_ms": 2.368,
+          "avg_presented_frame_ms": 2.368,
+          "p99_tick_ms": 4.524,
+          "paper_matrices": 0
+        },
+        {
+          "interpolation_fps": 60,
+          "subframes_per_tick": 3,
+          "avg_tick_ms": 7.625,
+          "avg_presented_frame_ms": 2.542,
+          "p99_tick_ms": 14.841,
+          "paper_matrices": 0
+        },
+        {
+          "interpolation_fps": 120,
+          "subframes_per_tick": 6,
+          "avg_tick_ms": 16.14,
+          "avg_presented_frame_ms": 2.69,
+          "p99_tick_ms": 34.437,
+          "paper_matrices": 0
+        },
+        {
+          "interpolation_fps": 240,
+          "subframes_per_tick": 12,
+          "avg_tick_ms": 25.665,
+          "avg_presented_frame_ms": 2.139,
+          "p99_tick_ms": 52.876,
+          "paper_matrices": 0
+        }
+      ],
+      "perf_gate_20hz": {
+        "method": "scripts/bench_ab.ps1 -GateBaseline fixm2_timer, 6 interleaved rounds, mean of per-scene medians",
+        "fixm2_timer": {
+          "avg_ms": 3.626,
+          "p99_ms": 7.456,
+          "cpu_ms": 1.511,
+          "gpu_ms": 2.006
+        },
+        "m3": {
+          "avg_ms": 3.124,
+          "p99_ms": 6.186,
+          "cpu_ms": 1.194,
+          "gpu_ms": 1.854
+        },
+        "crashes": "0/6",
+        "result": "PASS",
+        "note": "favourable gap is thermal drift (rounds 1 and 3 tied), not an attributable gain"
+      },
+      "room_cycle_leak_test": {
+        "rooms": 20,
+        "delta_bytes": 2396160,
+        "result": "PASS"
+      },
+      "report": "benchmarks/m3_interpolated.json"
     },
     "M4": {
       "name": "Refonte Graphique Bas Niveau (--mod-test=m4)",

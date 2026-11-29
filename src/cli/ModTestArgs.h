@@ -23,6 +23,9 @@ struct ModTestArgs {
     ModTestSuite suite = ModTestSuite::None;
     bool headlessBench = false;
     uint32_t benchFramesPerScene = 300;
+    // --interp-fps=N (m3): measure the reference scenes at this single interpolation rate instead of 20/60/120/240.
+    // 0 = all rates.
+    uint32_t interpFps = 0;
     std::string captureDir;
     std::optional<oot::core::HardwareProfileId> profileOverride;
     bool showHelp = false;

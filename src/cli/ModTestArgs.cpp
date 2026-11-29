@@ -126,6 +126,18 @@ ModTestArgs ParseModTestArgs(int argc, const char* const* argv) {
             args.benchFramesPerScene = parsed;
             continue;
         }
+        if (arg.starts_with("--interp-fps=")) {
+            const std::string_view val = arg.substr(13);
+            uint32_t parsed = 0;
+            const auto [ptr, ec] = std::from_chars(val.data(), val.data() + val.size(), parsed);
+            // Sub-frames are rendered at fps/20 per simulation tick: the rate must be a multiple of 20.
+            if (ec != std::errc{} || ptr != val.data() + val.size() || parsed < 20 || parsed % 20 != 0) {
+                args.parseError = "Invalid --interp-fps (multiple of 20 expected): " + std::string(val);
+                return args;
+            }
+            args.interpFps = parsed;
+            continue;
+        }
     }
     return args;
 }

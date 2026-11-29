@@ -28,6 +28,8 @@ endif()
 
 # Lightweight static library linked by both libultraship (perf counters) and soh (CLI/profiles)
 add_library(oot_reimagined_core STATIC
+    src/anim/InterpolationMath.cpp
+    src/anim/InterpolationMath.h
     src/core/HardwareProfiles.cpp
     src/core/HardwareProfiles.h
     src/cli/ModTestArgs.cpp
@@ -64,6 +66,15 @@ add_executable(oot_m0_smoke_test
 target_link_libraries(oot_m0_smoke_test PRIVATE oot_reimagined_core)
 add_test(NAME m0_foundation_smoke COMMAND oot_m0_smoke_test)
 
+add_executable(oot_m3_interpolation_test
+    tests/test_m3_interpolation.cpp
+)
+target_link_libraries(oot_m3_interpolation_test PRIVATE oot_reimagined_core)
+if(MSVC)
+    target_compile_options(oot_m3_interpolation_test PRIVATE /utf-8 /W4 /permissive-)
+endif()
+add_test(NAME m3_interpolation_math COMMAND oot_m3_interpolation_test)
+
 if(OOT_BUILD_ENGINE)
     if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/Shipwright/CMakeLists.txt")
         message(FATAL_ERROR "external/Shipwright submodule is not initialized. Run: git submodule update --init --recursive")
@@ -94,6 +105,8 @@ if(OOT_BUILD_ENGINE)
     # Compile full engine harness & PNG capture directly into the real soh.exe binary
     if(TARGET soh)
         target_sources(soh PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/core/ModSettings.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/core/ModSettings.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/testing/ModTestHarness.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/testing/ModTestHarness.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/testing/PngCapture.cpp
