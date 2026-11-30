@@ -46,6 +46,11 @@ add_library(oot_reimagined_core STATIC
     src/gpu/M4PostFx.cpp
     src/gpu/M4PostFx.h
     src/gpu/M4Gbi.h
+    src/gpu/M4Emissive.cpp
+    src/gpu/M4Emissive.h
+    src/gpu/M4Diagnostics.h
+    src/gpu/M4Lighting.cpp
+    src/gpu/M4Lighting.h
     src/testing/PerfMetrics.cpp
     src/testing/PerfMetrics.h
 )
@@ -120,6 +125,7 @@ if(OOT_BUILD_ENGINE)
     if(TARGET soh)
         target_sources(soh PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src/core/ModSettings.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/game/M4SceneLights.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/core/ModSettings.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/testing/ModTestHarness.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/testing/ModTestHarness.h

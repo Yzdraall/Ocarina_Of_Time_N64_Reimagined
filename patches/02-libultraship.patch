@@ -1,12 +1,13 @@
 diff --git a/include/fast/backends/gfx_direct3d_common.h b/include/fast/backends/gfx_direct3d_common.h
-index d5215c2a..d76235a5 100644
+index d5215c2a..90edd384 100644
 --- a/include/fast/backends/gfx_direct3d_common.h
 +++ b/include/fast/backends/gfx_direct3d_common.h
-@@ -9,13 +9,15 @@
+@@ -9,13 +9,16 @@
  #include "gfx_rendering_api.h"
  #include "d3d11.h"
  #include "d3dcompiler.h"
 +#include "gpu/M4Settings.h"
++#include "gpu/M4Diagnostics.h"
  
  namespace Fast {
  
@@ -19,7 +20,7 @@ index d5215c2a..d76235a5 100644
  };
  
  struct PerDrawCB {
-@@ -40,6 +42,7 @@ struct TextureData {
+@@ -40,6 +43,7 @@ struct TextureData {
      Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
      Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> resource_view;
      Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler_state;
@@ -27,7 +28,7 @@ index d5215c2a..d76235a5 100644
      uint32_t width;
      uint32_t height;
      bool linear_filtering;
-@@ -118,6 +121,12 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
+@@ -118,6 +122,12 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
      FilteringMode GetTextureFilter() override;
      void SetSrgbMode() override;
      ImTextureID GetTextureById(int id) override;
@@ -40,7 +41,7 @@ index d5215c2a..d76235a5 100644
  
      PFN_D3D11_CREATE_DEVICE mDX11CreateDevice;
      Microsoft::WRL::ComPtr<ID3D11DeviceContext> mContext;
-@@ -190,10 +199,31 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
+@@ -190,10 +200,68 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
      Microsoft::WRL::ComPtr<ID3D11Texture2D> mReadbackStaging;
      uint32_t mReadbackStagingW = 0;
      uint32_t mReadbackStagingH = 0;
@@ -54,11 +55,47 @@ index d5215c2a..d76235a5 100644
 +    void M4InvalidateStateCache();
 +    void M4FinishScene(bool preHud);
 +    void M4UploadPerFrameCb();
++    void M4BindDrawCb();
++    bool mM4ShaderEmissive = false;
++    std::vector<float> mM4TexEmissive;     // per texture id: gain of its emissive class (1 = none)
++    Microsoft::WRL::ComPtr<ID3D11Buffer> mM4DrawCb; // b3: per-draw emissive gain
++    float mM4LastEmissive = -1.0f;
++
++  public:
++    // Leak test: live objects of this backend (M4.1).
++    oot::gpu::M4LiveResources M4QueryLiveResources();
++
++  private:
 +    // Shader-affecting M4 options are latched on the first frame (programs and their blend states are cached).
 +    bool mM4ShaderLatched = false;
 +    bool mM4ShaderAniso = false;
 +    bool mM4ShaderA2c = false;
 +
++    // M4: asynchronous GetPixelDepth (ring of staging buffers, answered from the newest completed batch).
++    static constexpr uint32_t kM4DepthSlots = 3;
++    struct M4DepthSlot {
++        Microsoft::WRL::ComPtr<ID3D11Buffer> staging;
++        uint32_t capacity = 0;
++        std::vector<std::pair<float, float>> coords;
++        uint64_t serial = 0;
++        bool pending = false;
++    };
++    M4DepthSlot mM4DepthSlots[kM4DepthSlots];
++    uint32_t mM4DepthNext = 0;
++    uint64_t mM4DepthSerial = 0;
++    std::vector<std::pair<std::pair<float, float>, uint16_t>> mM4DepthLatest;
++    void M4DepthCollect(bool waitOldest);
++
++  public:
++    struct M4DepthStats {
++        uint64_t sync = 0;    // synchronous queries (vanilla path)
++        uint64_t exact = 0;   // async: same coordinate answered
++        uint64_t nearest = 0; // async: nearest known coordinate
++        uint64_t farFallback = 0; // async: no data yet, answered "far"
++        uint64_t blocked = 0; // async: ring full, waited
++    } mM4DepthStats;
++
++  private:
 +    bool mFrameCaptureRequested = false;
 +    bool mFrameCaptureReady = false;
 +    uint32_t mCapturedFrameW = 0;
@@ -69,7 +106,8 @@ index d5215c2a..d76235a5 100644
  std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures& cc_features,
 -                                             bool include_root_signature, bool three_point_filtering, bool use_srgb);
 +                                             bool include_root_signature, bool three_point_filtering, bool use_srgb,
-+                                             bool m4_aniso = false, bool m4_a2c = false);
++                                             bool m4_aniso = false, bool m4_a2c = false,
++                                             bool m4_emissive = false);
  } // namespace Fast
  #endif
  #endif
@@ -202,10 +240,10 @@ index 237a502a..05b68fd4 100644
      uintptr_t fb = Ship::Context::GetRawInstance()->GetWindow()->GetGfxFrameBuffer();
      if (fb) {
 diff --git a/src/fast/backends/gfx_direct3d11.cpp b/src/fast/backends/gfx_direct3d11.cpp
-index b986332d..0e92f5ff 100644
+index b986332d..f0f98976 100644
 --- a/src/fast/backends/gfx_direct3d11.cpp
 +++ b/src/fast/backends/gfx_direct3d11.cpp
-@@ -43,6 +43,10 @@
+@@ -43,6 +43,12 @@
  #include "nlohmann/json.hpp"
  
  #include "fast/Fast3dWindow.h"
@@ -213,10 +251,12 @@ index b986332d..0e92f5ff 100644
 +#include "testing/PerfMetrics.h"
 +#include "gpu/GpuTimers.h"
 +#include "gpu/M4PostFx.h"
++#include "gpu/M4Emissive.h"
++#include <dxgi1_4.h>
  
  #define DEBUG_D3D 0
  
-@@ -51,6 +55,7 @@ using namespace Microsoft::WRL; // For ComPtr
+@@ -51,6 +57,7 @@ using namespace Microsoft::WRL; // For ComPtr
  namespace Fast {
  
  GfxRenderingAPIDX11::~GfxRenderingAPIDX11() {
@@ -224,7 +264,7 @@ index b986332d..0e92f5ff 100644
  }
  
  GfxRenderingAPIDX11::GfxRenderingAPIDX11(GfxWindowBackendDXGI* backend) {
-@@ -207,6 +212,8 @@ void GfxRenderingAPIDX11::Init() {
+@@ -207,6 +214,8 @@ void GfxRenderingAPIDX11::Init() {
                        "D3DCompiler_47.dll not found");
      }
      mD3dCompile = (pD3DCompile)GetProcAddress(mCompilerModule, "D3DCompile");
@@ -233,17 +273,27 @@ index b986332d..0e92f5ff 100644
  
      // Create D3D11 mDevice
  
-@@ -239,6 +246,9 @@ void GfxRenderingAPIDX11::Init() {
+@@ -239,6 +248,19 @@ void GfxRenderingAPIDX11::Init() {
                    mWindowBackend->GetWindowHandle(), "Failed to get ID3D11Debug device.");
  #endif
  
 +    oot::gpu::GpuTimers::Instance().Init(mDevice.Get(), mContext.Get());
 +    oot::gpu::M4PostFx::Instance().Init(mDevice.Get(), mContext.Get(), (void*)mD3dCompile);
++    {
++        D3D11_BUFFER_DESC cbd{};
++        cbd.ByteWidth = 16;
++        cbd.Usage = D3D11_USAGE_DYNAMIC;
++        cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
++        cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
++        const float one[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
++        D3D11_SUBRESOURCE_DATA init{ one, 0, 0 };
++        ThrowIfFailed(mDevice->CreateBuffer(&cbd, &init, mM4DrawCb.GetAddressOf()));
++    }
 +
      // Create the default framebuffer which represents the window
      FramebufferDX11& fb = mFrameBuffers[CreateFramebuffer()];
  
-@@ -391,47 +401,31 @@ struct ShaderProgram* GfxRenderingAPIDX11::CreateAndLoadNewShader(uint64_t shade
+@@ -391,47 +413,31 @@ struct ShaderProgram* GfxRenderingAPIDX11::CreateAndLoadNewShader(uint64_t shade
      CCFeatures cc_features;
      gfx_cc_get_features(shader_id0, shader_id1, &cc_features);
  
@@ -286,12 +336,12 @@ index b986332d..0e92f5ff 100644
 +    const bool m4A2c =
 +        mM4ShaderA2c && cc_features.opt_texture_edge && cc_features.opt_alpha && !cc_features.opt_invisible;
 +    const auto shader = gfx_direct3d_common_build_shader(numFloats, cc_features, false, threePoint, mSrgbMode,
-+                                                         mM4ShaderAniso, mM4ShaderA2c);
++                                                         mM4ShaderAniso, mM4ShaderA2c, mM4ShaderEmissive);
 +
 +    // Bytecode comes from the persistent disk cache (keyed by ids, options and a hash of the HLSL source);
 +    // D3DCompile only runs the first time a given shader is ever seen.
 +    const uint32_t optionsMask = (threePoint ? 1u : 0u) | (mSrgbMode ? 2u : 0u) | (DEBUG_D3D ? 4u : 0u) |
-+                                 (mM4ShaderAniso ? 8u : 0u) | (m4A2c ? 16u : 0u);
++                                 (mM4ShaderAniso ? 8u : 0u) | (m4A2c ? 16u : 0u) | (mM4ShaderEmissive ? 32u : 0u);
 +    oot::gpu::CompiledShaderPair compiled{};
 +    bool wasCacheHit = false;
 +    std::string compileErr;
@@ -311,7 +361,7 @@ index b986332d..0e92f5ff 100644
                                               prg->pixel_shader.GetAddressOf()));
  
      // Input Layout
-@@ -485,7 +479,7 @@ struct ShaderProgram* GfxRenderingAPIDX11::CreateAndLoadNewShader(uint64_t shade
+@@ -485,7 +491,7 @@ struct ShaderProgram* GfxRenderingAPIDX11::CreateAndLoadNewShader(uint64_t shade
          ied[ied_index++] = { "INPUT", i, format, 0, D3D11_APPEND_ALIGNED_ELEMENT, D3D11_INPUT_PER_VERTEX_DATA, 0 };
      }
  
@@ -320,7 +370,7 @@ index b986332d..0e92f5ff 100644
                                               prg->input_layout.GetAddressOf()));
  
      // Blend state
-@@ -493,7 +487,13 @@ struct ShaderProgram* GfxRenderingAPIDX11::CreateAndLoadNewShader(uint64_t shade
+@@ -493,7 +499,13 @@ struct ShaderProgram* GfxRenderingAPIDX11::CreateAndLoadNewShader(uint64_t shade
      D3D11_BLEND_DESC blend_desc;
      ZeroMemory(&blend_desc, sizeof(D3D11_BLEND_DESC));
  
@@ -335,7 +385,23 @@ index b986332d..0e92f5ff 100644
          blend_desc.RenderTarget[0].BlendEnable = true;
          blend_desc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
          blend_desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-@@ -587,13 +587,53 @@ void GfxRenderingAPIDX11::UploadTexture(const uint8_t* rgba32_buf, uint32_t widt
+@@ -572,6 +584,15 @@ void GfxRenderingAPIDX11::UploadTexture(const uint8_t* rgba32_buf, uint32_t widt
+     texture_data->width = width;
+     texture_data->height = height;
+ 
++    {
++        const uint32_t id = mCurrentTextureIds[mCurrentTile];
++        if (mM4TexEmissive.size() <= id) {
++            mM4TexEmissive.resize(id + 1, 1.0f);
++        }
++        mM4TexEmissive[id] = oot::gpu::EmissiveGainFor(oot::gpu::ClassifyEmissiveUpload(rgba32_buf, width, height),
++                                                       mM4.emissiveGain);
++    }
++
+     D3D11_TEXTURE2D_DESC texture_desc;
+     ZeroMemory(&texture_desc, sizeof(D3D11_TEXTURE2D_DESC));
+ 
+@@ -587,13 +608,53 @@ void GfxRenderingAPIDX11::UploadTexture(const uint8_t* rgba32_buf, uint32_t widt
      texture_desc.SampleDesc.Count = 1;
      texture_desc.SampleDesc.Quality = 0;
  
@@ -394,7 +460,7 @@ index b986332d..0e92f5ff 100644
  
      // Create shader resource view from texture
  
-@@ -612,11 +652,21 @@ void GfxRenderingAPIDX11::SetSamplerParameters(int tile, bool linear_filter, uin
+@@ -612,11 +673,21 @@ void GfxRenderingAPIDX11::SetSamplerParameters(int tile, bool linear_filter, uin
      sampler_desc.AddressV = gfx_cm_to_d3d11(cmt);
      sampler_desc.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
      sampler_desc.MinLOD = 0;
@@ -417,7 +483,7 @@ index b986332d..0e92f5ff 100644
      // This function is called twice per texture, the first one only to set default values.
      // Maybe that could be skipped? Anyway, make sure to release the first default sampler
      // state before setting the actual one.
-@@ -681,17 +731,22 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
+@@ -681,17 +752,22 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
          depth_stencil_desc.DepthEnable = mCurrentDepthTest || mCurrentDepthMask;
          depth_stencil_desc.DepthWriteMask =
              mCurrentDepthMask ? D3D11_DEPTH_WRITE_MASK_ALL : D3D11_DEPTH_WRITE_MASK_ZERO;
@@ -444,7 +510,7 @@ index b986332d..0e92f5ff 100644
  
          mRasterizerState.Reset();
  
-@@ -721,6 +776,14 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
+@@ -721,6 +797,14 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
          }
          rasterizer_desc.SlopeScaledDepthBias = mCurrentZmodeDecal ? SSDB : 0.0f;
          rasterizer_desc.DepthBiasClamp = 0.0f;
@@ -459,7 +525,7 @@ index b986332d..0e92f5ff 100644
          rasterizer_desc.DepthClipEnable = false;
          rasterizer_desc.ScissorEnable = true;
          rasterizer_desc.MultisampleEnable = false;
-@@ -728,6 +791,7 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
+@@ -728,6 +812,7 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
  
          ThrowIfFailed(mDevice->CreateRasterizerState(&rasterizer_desc, mRasterizerState.GetAddressOf()));
          mContext->RSSetState(mRasterizerState.Get());
@@ -467,7 +533,7 @@ index b986332d..0e92f5ff 100644
      }
  
      bool textures_changed = false;
-@@ -743,6 +807,7 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
+@@ -743,6 +828,7 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
              if (mLastResourceViews[i].Get() != mTextures[mCurrentTextureIds[i]].resource_view.Get()) {
                  mLastResourceViews[i] = mTextures[mCurrentTextureIds[i]].resource_view.Get();
                  mContext->PSSetShaderResources(i, 1, mTextures[mCurrentTextureIds[i]].resource_view.GetAddressOf());
@@ -475,7 +541,7 @@ index b986332d..0e92f5ff 100644
  
                  if (mCurrentFilterMode == FILTER_THREE_POINT) {
                      mPerDrawCbData.mTextures[i].width = mTextures[mCurrentTextureIds[i]].width;
-@@ -753,9 +818,15 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
+@@ -753,9 +839,36 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
  
                  if (mLastSamplerStates[i].Get() != mTextures[mCurrentTextureIds[i]].sampler_state.Get()) {
                      mLastSamplerStates[i] = mTextures[mCurrentTextureIds[i]].sampler_state.Get();
@@ -488,10 +554,31 @@ index b986332d..0e92f5ff 100644
 +                ID3D11SamplerState* aniso = td.sampler_aniso ? td.sampler_aniso.Get() : td.sampler_state.Get();
 +                mContext->PSSetSamplers(6 + i, 1, &aniso);
 +            }
++        }
++    }
++
++    if (mM4ShaderEmissive) {
++        float gain = 1.0f;
++        if ((mPerFrameCbData.m4_flags & 1u) != 0u) {
++            for (int i = 0; i < 2; i++) {
++                const uint32_t id = mCurrentTextureIds[i];
++                if (mShaderProgram->usedTextures[i] && id < mM4TexEmissive.size()) {
++                    gain = std::max(gain, mM4TexEmissive[id]);
++                }
++            }
++        }
++        if (gain != mM4LastEmissive) {
++            mM4LastEmissive = gain;
++            D3D11_MAPPED_SUBRESOURCE ems;
++            if (SUCCEEDED(mContext->Map(mM4DrawCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ems))) {
++                const float data[4] = { gain, 0.0f, 0.0f, 0.0f };
++                memcpy(ems.pData, data, sizeof(data));
++                mContext->Unmap(mM4DrawCb.Get(), 0);
++            }
          }
      }
  
-@@ -770,7 +841,7 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
+@@ -770,7 +883,7 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
  
      // G_ZS_PRIM: upload prim_depth cbuffer when it changed
      if (mPrimDepthDirty) {
@@ -500,7 +587,7 @@ index b986332d..0e92f5ff 100644
          D3D11_MAPPED_SUBRESOURCE ms;
          ZeroMemory(&ms, sizeof(D3D11_MAPPED_SUBRESOURCE));
          mContext->Map(mPerPrimDepthCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms);
-@@ -800,10 +871,12 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
+@@ -800,10 +913,12 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
          mContext->IASetInputLayout(mShaderProgram->input_layout.Get());
          mContext->VSSetShader(mShaderProgram->vertex_shader.Get(), 0, 0);
          mContext->PSSetShader(mShaderProgram->pixel_shader.Get(), 0, 0);
@@ -513,7 +600,7 @@ index b986332d..0e92f5ff 100644
          }
      }
  
-@@ -813,6 +886,7 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
+@@ -813,6 +928,7 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
      }
  
      mContext->Draw(buf_vbo_num_tris * 3, 0);
@@ -521,7 +608,15 @@ index b986332d..0e92f5ff 100644
  }
  
  void GfxRenderingAPIDX11::OnResize() {
-@@ -832,6 +906,12 @@ void GfxRenderingAPIDX11::StartFrame() {
+@@ -823,6 +939,7 @@ void GfxRenderingAPIDX11::StartFrame() {
+     // Set per-frame constant buffer
+     ID3D11Buffer* buffers[3] = { mPerFrameCb.Get(), mPerDrawCb.Get(), mPerPrimDepthCb.Get() };
+     mContext->PSSetConstantBuffers(0, 3, buffers);
++    M4BindDrawCb();
+ 
+     mPerFrameCbData.noise_frame++;
+     if (mPerFrameCbData.noise_frame > 150) {
+@@ -832,6 +949,12 @@ void GfxRenderingAPIDX11::StartFrame() {
  }
  
  void GfxRenderingAPIDX11::EndFrame() {
@@ -534,7 +629,7 @@ index b986332d..0e92f5ff 100644
      mContext->Flush();
  }
  
-@@ -934,8 +1014,7 @@ void GfxRenderingAPIDX11::StartDrawToFramebuffer(int fb_id, float noise_scale) {
+@@ -934,8 +1057,7 @@ void GfxRenderingAPIDX11::StartDrawToFramebuffer(int fb_id, float noise_scale) {
      FramebufferDX11& fb = mFrameBuffers[fb_id];
      mRenderTargetHeight = mTextures[fb.texture_id].height;
  
@@ -544,7 +639,7 @@ index b986332d..0e92f5ff 100644
  
      mCurrentFramebuffer = fb_id;
  
-@@ -951,13 +1030,18 @@ void GfxRenderingAPIDX11::StartDrawToFramebuffer(int fb_id, float noise_scale) {
+@@ -951,13 +1073,18 @@ void GfxRenderingAPIDX11::StartDrawToFramebuffer(int fb_id, float noise_scale) {
  }
  
  void GfxRenderingAPIDX11::ClearFramebuffer(bool color, bool depth) {
@@ -564,7 +659,7 @@ index b986332d..0e92f5ff 100644
      }
  }
  
-@@ -990,6 +1074,24 @@ void GfxRenderingAPIDX11::CopyFramebuffer(int fb_dst_id, int fb_src_id, int srcX
+@@ -990,6 +1117,24 @@ void GfxRenderingAPIDX11::CopyFramebuffer(int fb_dst_id, int fb_src_id, int srcX
      TextureData& td_dst = mTextures[fb_dst.texture_id];
      TextureData& td_src = mTextures[fb_src.texture_id];
  
@@ -589,7 +684,7 @@ index b986332d..0e92f5ff 100644
      // Textures are the same size so we can do a direct copy or resolve
      if (td_src.height == td_dst.height && td_src.width == td_dst.width) {
          if (fb_src.msaa_level <= 1) {
-@@ -1181,14 +1283,20 @@ GfxRenderingAPIDX11::GetPixelDepth(int fb_id, const std::set<std::pair<float, fl
+@@ -1181,14 +1326,20 @@ GfxRenderingAPIDX11::GetPixelDepth(int fb_id, const std::set<std::pair<float, fl
  
      D3D11_MAPPED_SUBRESOURCE ms;
  
@@ -612,7 +707,7 @@ index b986332d..0e92f5ff 100644
      mContext->CSSetUnorderedAccessViews(0, 1, mDepthValueOutputUav.GetAddressOf(), nullptr);
  
      ThrowIfFailed(mContext->Map(mCoordBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms));
-@@ -1209,7 +1317,7 @@ GfxRenderingAPIDX11::GetPixelDepth(int fb_id, const std::set<std::pair<float, fl
+@@ -1209,21 +1360,80 @@ GfxRenderingAPIDX11::GetPixelDepth(int fb_id, const std::set<std::pair<float, fl
      ID3D11RenderTargetView* null_arr1[1] = { nullptr };
      mContext->OMSetRenderTargets(1, null_arr1, nullptr);
  
@@ -621,7 +716,66 @@ index b986332d..0e92f5ff 100644
      mContext->CSSetShaderResources(0, 2, srvs);
  
      mContext->Dispatch(coordinates.size(), 1, 1);
-@@ -1220,7 +1328,9 @@ GfxRenderingAPIDX11::GetPixelDepth(int fb_id, const std::set<std::pair<float, fl
+ 
++    std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff> res;
++    if (mM4.hdrScene) {
++        // M4: asynchronous readback. The game asks for depths during Play_Draw (lens flares, Navi / torch glows);
++        // a synchronous Map waits for the GPU to finish the previous frame and serialises CPU and GPU. The query is
++        // copied into a ring of staging buffers and answered from the newest completed batch (1-2 frames old):
++        // same coordinate, else the nearest one within 24 px, else "far" (visible) until data arrives.
++        M4DepthSlot& slot = mM4DepthSlots[mM4DepthNext];
++        if (slot.pending) {
++            M4DepthCollect(true); // ring full: wait for the oldest batch
++        }
++        const UINT bytes = (UINT)(sizeof(float) * coordinates.size());
++        if (slot.capacity < coordinates.size()) {
++            D3D11_BUFFER_DESC sd{};
++            sd.Usage = D3D11_USAGE_STAGING;
++            sd.ByteWidth = bytes;
++            sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++            sd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
++            sd.StructureByteStride = sizeof(float);
++            slot.staging.Reset();
++            ThrowIfFailed(mDevice->CreateBuffer(&sd, nullptr, slot.staging.GetAddressOf()));
++            slot.capacity = (uint32_t)coordinates.size();
++        }
++        D3D11_BOX box{ 0, 0, 0, bytes, 1, 1 };
++        mContext->CopySubresourceRegion(slot.staging.Get(), 0, 0, 0, 0, mDepthValueOutputBuffer.Get(), 0, &box);
++        slot.coords.assign(coordinates.begin(), coordinates.end());
++        slot.serial = ++mM4DepthSerial;
++        slot.pending = true;
++        mM4DepthNext = (mM4DepthNext + 1) % kM4DepthSlots;
++        M4DepthCollect(false);
++        for (const auto& coord : coordinates) {
++            uint16_t value = 65532; // far: visible
++            bool found = false, exact = false;
++            float best = 24.0f * 24.0f;
++            for (const auto& known : mM4DepthLatest) {
++                const float dx = known.first.first - coord.first, dy = known.first.second - coord.second;
++                const float d2 = dx * dx + dy * dy;
++                if (d2 == 0.0f) {
++                    value = known.second;
++                    found = exact = true;
++                    ++mM4DepthStats.exact;
++                    break;
++                }
++                if (d2 <= best) {
++                    best = d2;
++                    value = known.second;
++                    found = true;
++                }
++            }
++            if (!found) {
++                ++mM4DepthStats.farFallback;
++            } else if (!exact) {
++                ++mM4DepthStats.nearest;
++            }
++            res.emplace(coord, value);
++        }
++    } else {
+     mContext->CopyResource(mDepthValueOutputBufferCopy.Get(), mDepthValueOutputBuffer.Get());
+     ThrowIfFailed(mContext->Map(mDepthValueOutputBufferCopy.Get(), 0, D3D11_MAP_READ, 0, &ms));
+-    std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff> res;
      {
          size_t i = 0;
          for (const auto& coord : coordinates) {
@@ -632,10 +786,50 @@ index b986332d..0e92f5ff 100644
          }
      }
      mContext->Unmap(mDepthValueOutputBufferCopy.Get(), 0);
-@@ -1239,6 +1349,198 @@ void GfxRenderingAPIDX11::SetSrgbMode() {
++    ++mM4DepthStats.sync;
++    }
+ 
+     ID3D11ShaderResourceView* null_arr[2] = { nullptr, nullptr };
+     mContext->CSSetShaderResources(0, 2, null_arr);
+@@ -1239,6 +1449,276 @@ void GfxRenderingAPIDX11::SetSrgbMode() {
      mSrgbMode = true;
  }
  
++void GfxRenderingAPIDX11::M4DepthCollect(bool waitOldest) {
++    // Oldest pending first; the newest completed batch becomes the answer set.
++    for (uint32_t k = 0; k < kM4DepthSlots; k++) {
++        M4DepthSlot* oldest = nullptr;
++        for (auto& sl : mM4DepthSlots) {
++            if (sl.pending && (oldest == nullptr || sl.serial < oldest->serial)) {
++                oldest = &sl;
++            }
++        }
++        if (oldest == nullptr) {
++            return;
++        }
++        D3D11_MAPPED_SUBRESOURCE ms{};
++        const HRESULT hr =
++            mContext->Map(oldest->staging.Get(), 0, D3D11_MAP_READ, waitOldest ? 0 : D3D11_MAP_FLAG_DO_NOT_WAIT, &ms);
++        if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
++            return;
++        }
++        if (waitOldest) {
++            ++mM4DepthStats.blocked;
++            waitOldest = false;
++        }
++        oldest->pending = false;
++        if (FAILED(hr)) {
++            continue;
++        }
++        mM4DepthLatest.clear();
++        for (size_t i = 0; i < oldest->coords.size(); i++) {
++            const float d = ((const float*)ms.pData)[i];
++            mM4DepthLatest.emplace_back(oldest->coords[i], (uint16_t)((mM4ReversedZ ? 1.0f - d : d) * 65532.0f));
++        }
++        mContext->Unmap(oldest->staging.Get(), 0);
++    }
++}
++
 +void GfxRenderingAPIDX11::M4BindFramebuffer(int fb_id) {
 +    auto& post = oot::gpu::M4PostFx::Instance();
 +    if (fb_id == mM4SceneFb && post.SceneActive()) {
@@ -672,6 +866,48 @@ index b986332d..0e92f5ff 100644
 +    mLastZmodeDecal = -1;
 +    ID3D11Buffer* buffers[3] = { mPerFrameCb.Get(), mPerDrawCb.Get(), mPerPrimDepthCb.Get() };
 +    mContext->PSSetConstantBuffers(0, 3, buffers);
++    M4BindDrawCb();
++}
++
++void GfxRenderingAPIDX11::M4BindDrawCb() {
++    if (mM4DrawCb) {
++        mContext->PSSetConstantBuffers(3, 1, mM4DrawCb.GetAddressOf());
++    }
++}
++
++oot::gpu::M4LiveResources GfxRenderingAPIDX11::M4QueryLiveResources() {
++    oot::gpu::M4LiveResources r{};
++    r.valid = true;
++    for (const TextureData& t : mTextures) {
++        if (t.texture) {
++            ++r.textures;
++            D3D11_TEXTURE2D_DESC d{};
++            t.texture->GetDesc(&d);
++            uint64_t w = d.Width, h = d.Height;
++            for (UINT m = 0; m < d.MipLevels; ++m) {
++                r.textureBytes += w * h * 4 * d.SampleDesc.Count;
++                w = w > 1 ? w / 2 : 1;
++                h = h > 1 ? h / 2 : 1;
++            }
++        }
++        r.samplers += (t.sampler_state ? 1u : 0u) + (t.sampler_aniso ? 1u : 0u);
++    }
++    r.shaderPrograms = (uint32_t)mShaderProgramPool.size();
++    r.framebuffers = (uint32_t)mFrameBuffers.size();
++    Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
++    Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
++    Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter3;
++    if (SUCCEEDED(mDevice.As(&dxgiDevice)) && SUCCEEDED(dxgiDevice->GetAdapter(adapter.GetAddressOf())) &&
++        SUCCEEDED(adapter.As(&adapter3))) {
++        DXGI_QUERY_VIDEO_MEMORY_INFO local{}, nonLocal{};
++        if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local))) {
++            r.gpuLocalBytes = local.CurrentUsage;
++        }
++        if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonLocal))) {
++            r.gpuNonLocalBytes = nonLocal.CurrentUsage;
++        }
++    }
++    return r;
 +}
 +
 +void GfxRenderingAPIDX11::M4FinishScene(bool preHud) {
@@ -705,6 +941,7 @@ index b986332d..0e92f5ff 100644
 +        mM4ShaderLatched = true;
 +        mM4ShaderAniso = mM4.anisotropy > 1 && mM4.textureMips;
 +        mM4ShaderA2c = mM4.alphaToCoverage && mM4.hdrScene && mM4.sceneMsaa > 1;
++        mM4ShaderEmissive = mM4.hdrScene && mM4.emissiveGain > 1.0f;
 +    }
 +    mPerFrameCbData.m4_flags = 1u; // 3D world first; uploaded by the StartDrawToFramebuffer that follows
 +    oot::gpu::GpuTimers::Instance().BeginFrame();
@@ -831,27 +1068,28 @@ index b986332d..0e92f5ff 100644
  #define RAND_NOISE "((random(float3(floor(screenSpace.xy * noise_scale), noise_frame)) + 1.0) / 2.0)"
  
  static const char* prism_shader_item_to_str(uint32_t item, bool with_alpha, bool only_alpha, bool inputs_have_alpha,
-@@ -1390,7 +1692,8 @@ std::optional<std::string> dx_include_fs(const std::string& path) {
+@@ -1390,7 +1870,8 @@ std::optional<std::string> dx_include_fs(const std::string& path) {
  }
  
  std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures& cc_features,
 -                                             bool include_root_signature, bool three_point_filtering, bool use_srgb) {
 +                                             bool include_root_signature, bool three_point_filtering, bool use_srgb,
-+                                             bool m4_aniso, bool m4_a2c) {
++                                             bool m4_aniso, bool m4_a2c, bool m4_emissive) {
      raw_numFloats = 4;
  
      prism::Processor processor;
-@@ -1432,6 +1735,8 @@ std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures
+@@ -1432,6 +1913,9 @@ std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures
          { "o_root_signature", include_root_signature },
          { "o_three_point_filtering", three_point_filtering },
          { "srgb_mode", use_srgb },
 +        { "o_m4_aniso", m4_aniso },
++        { "o_m4_emissive", m4_emissive },
 +        { "o_m4_a2c", m4_a2c && cc_features.opt_texture_edge && cc_features.opt_alpha && !cc_features.opt_invisible },
          { "append_formula", (InvokeFunc)prism_append_formula },
          { "update_floats", (InvokeFunc)update_raw_floats },
      };
 diff --git a/src/fast/backends/gfx_dxgi.cpp b/src/fast/backends/gfx_dxgi.cpp
-index 09c04da3..90eefbd2 100644
+index 09c04da3..219f62b2 100644
 --- a/src/fast/backends/gfx_dxgi.cpp
 +++ b/src/fast/backends/gfx_dxgi.cpp
 @@ -34,6 +34,7 @@
@@ -862,16 +1100,21 @@ index 09c04da3..90eefbd2 100644
  
  #define DECLARE_GFX_DXGI_FUNCTIONS
  #include "fast/backends/gfx_dxgi.h"
-@@ -605,7 +606,7 @@ void GfxWindowBackendDXGI::Init(const char* game_name, const char* gfx_api_name,
+@@ -605,7 +606,12 @@ void GfxWindowBackendDXGI::Init(const char* game_name, const char* gfx_api_name,
  
      LoadDxgi();
  
 -    ShowWindow(h_wnd, SW_SHOW);
 +    ShowWindow(h_wnd, OotPerf_IsHeadlessMode() ? SW_SHOWNOACTIVATE : SW_SHOW);
++    if (OotPerf_IsHeadlessMode()) {
++        // The first ShowWindow of a process may follow the launcher's STARTUPINFO (hidden / minimized when started
++        // from a background shell), which leaves a 1x1 swap chain: the second call is always honoured.
++        ShowWindow(h_wnd, SW_SHOWNOACTIVATE);
++    }
      UpdateWindow(h_wnd);
  
      // Get refresh rate
-@@ -789,6 +790,13 @@ static uint64_t qpc_to_100ns(uint64_t qpc) {
+@@ -789,6 +795,13 @@ static uint64_t qpc_to_100ns(uint64_t qpc) {
  }
  
  bool GfxWindowBackendDXGI::IsFrameReady() {
@@ -885,7 +1128,7 @@ index 09c04da3..90eefbd2 100644
      DXGI_FRAME_STATISTICS stats;
      if (swap_chain->GetFrameStatistics(&stats) == S_OK &&
          (stats.SyncRefreshCount != 0 || stats.SyncQPCTime.QuadPart != 0ULL)) {
-@@ -915,6 +923,17 @@ bool GfxWindowBackendDXGI::IsFrameReady() {
+@@ -915,6 +928,17 @@ bool GfxWindowBackendDXGI::IsFrameReady() {
  }
  
  void GfxWindowBackendDXGI::SwapBuffersBegin() {
@@ -904,20 +1147,39 @@ index 09c04da3..90eefbd2 100644
      // V-Sync) breaks VRR and introduces even more input lag than capping via normal V-Sync does. Get the present
      // interval the user wants instead (V-Sync toggle).
 diff --git a/src/fast/interpreter.cpp b/src/fast/interpreter.cpp
-index 730b6f25..14a79a0e 100644
+index 730b6f25..5280d2be 100644
 --- a/src/fast/interpreter.cpp
 +++ b/src/fast/interpreter.cpp
-@@ -37,6 +37,9 @@
+@@ -37,6 +37,10 @@
  #include "ship/utils/Utils.h"
  #include "ship/Context.h"
  #include "ship/config/ConsoleVariable.h"
 +#include "testing/PerfMetrics.h"
 +#include "gpu/M4Settings.h"
 +#include "gpu/M4Gbi.h"
++#include "gpu/M4Emissive.h"
  
  #include "libultraship/libultra/os.h"
  
-@@ -1483,6 +1486,7 @@ void Interpreter::CalculateNormalDir(const F3DLight_t* light, float coeffs[3]) {
+@@ -1315,6 +1319,17 @@ void Interpreter::ImportTexture(int i, int tile, bool importReplacement) {
+         return;
+     }
+ 
++    // M4: the backend classifies the texture (emissive light sources) from its resource path at upload.
++    struct M4EmissiveContext {
++        explicit M4EmissiveContext(const RawTexMetadata* m) {
++            oot::gpu::SetEmissiveUploadContext(
++                (m != nullptr && m->resource != nullptr) ? m->resource->GetInitData()->Path.c_str() : nullptr);
++        }
++        ~M4EmissiveContext() {
++            oot::gpu::SetEmissiveUploadContext(nullptr);
++        }
++    } m4EmissiveContext(metadata);
++
+     // Guard against zero-sized textures that would cause divide-by-zero
+     // or GPU API errors in UploadTexture.
+     if (mRdp->texture_tile[tile].line_size_bytes == 0 || mRdp->loaded_texture[tmemIdex].size_bytes == 0 ||
+@@ -1483,6 +1498,7 @@ void Interpreter::CalculateNormalDir(const F3DLight_t* light, float coeffs[3]) {
  }
  
  void Interpreter::GfxSpMatrix(uint8_t parameters, const int32_t* addr) {
@@ -925,7 +1187,7 @@ index 730b6f25..14a79a0e 100644
      float matrix[4][4];
  
      if (auto it = mCurMtxReplacements->find((Mtx*)addr); it != mCurMtxReplacements->end()) {
-@@ -1595,6 +1599,13 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
+@@ -1595,6 +1611,13 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
                    v->ob[2] * mRsp->MP_matrix[2][2] + mRsp->MP_matrix[3][2];
          float w = v->ob[0] * mRsp->MP_matrix[0][3] + v->ob[1] * mRsp->MP_matrix[1][3] +
                    v->ob[2] * mRsp->MP_matrix[2][3] + mRsp->MP_matrix[3][3];
@@ -939,7 +1201,7 @@ index 730b6f25..14a79a0e 100644
  
          float world_pos[3] = { 0.0 };
          if (mRsp->geometry_mode & G_LIGHTING_POSITIONAL) {
-@@ -1744,6 +1755,7 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
+@@ -1744,6 +1767,7 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
          d->y = y;
          d->z = z;
          d->w = w;
@@ -947,7 +1209,7 @@ index 730b6f25..14a79a0e 100644
  
          if (mRsp->geometry_mode & G_FOG) {
              if (fabsf(w) < 0.001f) {
-@@ -2101,7 +2113,7 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
+@@ -2101,7 +2125,7 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
      for (int i = 0; i < 3; i++) {
          float z = v_arr[i]->z, w = v_arr[i]->w;
          if (clip_parameters.z_is_from_0_to_1) {
@@ -956,7 +1218,7 @@ index 730b6f25..14a79a0e 100644
          }
  
          mBufVbo[mBufVboLen++] = v_arr[i]->x;
-@@ -2285,6 +2297,7 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
+@@ -2285,6 +2309,7 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
  }
  
  void Interpreter::GfxSpGeometryMode(uint32_t clear, uint32_t set) {
@@ -964,7 +1226,7 @@ index 730b6f25..14a79a0e 100644
      mRsp->geometry_mode &= ~clear;
      mRsp->geometry_mode |= set;
  }
-@@ -2465,6 +2478,7 @@ void Interpreter::GfxDpSetScissor(uint32_t mode, uint32_t ulx, uint32_t uly, uin
+@@ -2465,6 +2490,7 @@ void Interpreter::GfxDpSetScissor(uint32_t mode, uint32_t ulx, uint32_t uly, uin
  
  void Interpreter::GfxDpSetTextureImage(uint32_t format, uint32_t size, uint32_t width, const char* texPath,
                                         uint32_t texFlags, RawTexMetadata rawTexMetdata, const void* addr) {
@@ -972,7 +1234,7 @@ index 730b6f25..14a79a0e 100644
      // fprintf(stderr, "GfxDpSetTextureImage: %s (width=%d; size=0x%X)\n",
      //         rawTexMetdata.resource ? rawTexMetdata.resource->GetInitData()->Path.c_str() : nullptr, width, size);
      mRdp->texture_to_load.addr = (const uint8_t*)addr;
-@@ -2477,6 +2491,7 @@ void Interpreter::GfxDpSetTextureImage(uint32_t format, uint32_t size, uint32_t
+@@ -2477,6 +2503,7 @@ void Interpreter::GfxDpSetTextureImage(uint32_t format, uint32_t size, uint32_t
  void Interpreter::GfxDpSetTile(uint8_t fmt, uint32_t siz, uint32_t line, uint32_t tmem, uint8_t tile, uint32_t palette,
                                 uint32_t cmt, uint32_t maskt, uint32_t shiftt, uint32_t cms, uint32_t masks,
                                 uint32_t shifts) {
@@ -980,7 +1242,7 @@ index 730b6f25..14a79a0e 100644
      // OTRTODO:
      // SUPPORT_CHECK(tmem == 0 || tmem == 256);
  
-@@ -2756,6 +2771,7 @@ static void GfxDpSetCombineMode(uint32_t rgb, uint32_t alpha) {
+@@ -2756,6 +2783,7 @@ static void GfxDpSetCombineMode(uint32_t rgb, uint32_t alpha) {
  }*/
  
  void Interpreter::GfxDpSetCombineMode(uint32_t rgb, uint32_t alpha, uint32_t rgb_cyc2, uint32_t alpha_cyc2) {
@@ -988,7 +1250,7 @@ index 730b6f25..14a79a0e 100644
      mRdp->combine_mode = rgb | (alpha << 16) | ((uint64_t)rgb_cyc2 << 28) | ((uint64_t)alpha_cyc2 << 44);
  }
  
-@@ -2851,21 +2867,25 @@ void Interpreter::GfxDrawRectangle(int32_t ulx, int32_t uly, int32_t lrx, int32_
+@@ -2851,21 +2879,25 @@ void Interpreter::GfxDrawRectangle(int32_t ulx, int32_t uly, int32_t lrx, int32_
      ul->y = ulyf;
      ul->z = -1.0f;
      ul->w = 1.0f;
@@ -1014,7 +1276,7 @@ index 730b6f25..14a79a0e 100644
  
      // The coordinates for texture rectangle shall bypass the viewport setting
      struct XYWidthHeight default_viewport;
-@@ -3099,6 +3119,7 @@ void Interpreter::GfxSpSetOtherMode(uint32_t shift, uint32_t num_bits, uint64_t
+@@ -3099,6 +3131,7 @@ void Interpreter::GfxSpSetOtherMode(uint32_t shift, uint32_t num_bits, uint64_t
  }
  
  void Interpreter::GfxDpSetOtherMode(uint32_t h, uint32_t l) {
@@ -1022,7 +1284,7 @@ index 730b6f25..14a79a0e 100644
      mRdp->other_mode_h = h;
      mRdp->other_mode_l = l;
  }
-@@ -4248,6 +4269,18 @@ bool gfx_set_timg_fb_handler_custom(F3DGfx** cmd0) {
+@@ -4248,6 +4281,18 @@ bool gfx_set_timg_fb_handler_custom(F3DGfx** cmd0) {
      return false;
  }
  
@@ -1041,7 +1303,7 @@ index 730b6f25..14a79a0e 100644
  bool gfx_set_grayscale_handler_custom(F3DGfx** cmd0) {
      Interpreter* gfx = mInstance.lock().get();
      F3DGfx* cmd = *cmd0;
-@@ -4735,6 +4768,7 @@ static constexpr UcodeHandler otrHandlers = {
+@@ -4735,6 +4780,7 @@ static constexpr UcodeHandler otrHandlers = {
      { OTR_G_MOVEMEM_HASH, { "OTR_G_MOVEMEM_HASH", gfx_movemem_handler_otr } },      // OTR_G_MOVEMEM_HASH
      { OTR_G_PUSH_SHADER, { "G_PUSH_SHADER", gfx_push_shader } },
      { OTR_G_POP_SHADER, { "G_POP_SHADER", gfx_pop_shader } },
@@ -1049,7 +1311,7 @@ index 730b6f25..14a79a0e 100644
      { RDP_G_LOADBLOCK_WIDE, { "G_LOADBLOCK_WIDE", gfx_load_block_wide_handler_rdp } }, // RDP_G_LOADBLOCK_WIDE (-15)
      { RDP_G_VTX_WIDE, { "G_VTX_WIDE", gfx_vtx_handler_f3dex2 } },                      // RDP_G_VTX_WIDE (-16)
      { RDP_G_TRI1_WIDE, { "G_TRI1_WIDE", gfx_tri1_handler_f3dex2 } },                   // RDP_G_TRI1_WIDE (-17)
-@@ -5155,6 +5189,9 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
+@@ -5155,6 +5201,9 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
      mRapi->UpdateFramebufferParameters(0, mGfxCurrentWindowDimensions.width, mGfxCurrentWindowDimensions.height, 1,
                                         false, true, true, !mRendersToFb);
      mRapi->StartFrame();
@@ -1059,7 +1321,7 @@ index 730b6f25..14a79a0e 100644
      mRapi->StartDrawToFramebuffer(mRendersToFb ? mGameFb : 0, (float)mCurDimensions.height / mNativeDimensions.height);
      mRapi->ClearFramebuffer(true, true);
      mRdp->viewport_or_scissor_changed = true;
-@@ -5184,6 +5221,7 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
+@@ -5184,6 +5233,7 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
      }
  
      Flush();
@@ -1068,10 +1330,10 @@ index 730b6f25..14a79a0e 100644
      currentDir = std::stack<std::string>();
  
 diff --git a/src/fast/shaders/directx/default.shader.hlsl b/src/fast/shaders/directx/default.shader.hlsl
-index 3025a112..65d968f9 100644
+index 3025a112..5ddba70b 100644
 --- a/src/fast/shaders/directx/default.shader.hlsl
 +++ b/src/fast/shaders/directx/default.shader.hlsl
-@@ -57,6 +57,10 @@ float4 grayscale : GRAYSCALE;
+@@ -57,6 +57,16 @@ float4 grayscale : GRAYSCALE;
      SamplerState g_sampler1 : register(s1);
  @end
  
@@ -1079,10 +1341,16 @@ index 3025a112..65d968f9 100644
 +SamplerState g_samplerAniso0 : register(s6);
 +SamplerState g_samplerAniso1 : register(s7);
 +@end
++@if(o_m4_emissive)
++cbuffer M4DrawCB : register(b3) {
++    float m4_emissive; // M4: HDR gain of emissive light sources (1 = none), 3D world only
++    float3 m4_pad;
++}
++@end
  @if(o_masks[0]) Texture2D g_textureMask0 : register(t2);
  @if(o_masks[1]) Texture2D g_textureMask1 : register(t3);
  
-@@ -66,7 +70,16 @@ float4 grayscale : GRAYSCALE;
+@@ -66,7 +76,16 @@ float4 grayscale : GRAYSCALE;
  cbuffer PerFrameCB : register(b0) {
      uint noise_frame;
      float noise_scale;
@@ -1099,7 +1367,7 @@ index 3025a112..65d968f9 100644
  
  float random(in float3 value) {
      float random = dot(value, float3(12.9898, 78.233, 37.719));
-@@ -86,7 +99,11 @@ cbuffer PerDrawCB : register(b1) {
+@@ -86,7 +105,11 @@ cbuffer PerDrawCB : register(b1) {
      } textures[2];
  }
  
@@ -1111,7 +1379,7 @@ index 3025a112..65d968f9 100644
  
  float4 tex2D3PointFilter(in Texture2D tex, in SamplerState tSampler, in float2 texCoord, in float2 texSize) {
      float2 offset = frac(texCoord * texSize - float2(0.5, 0.5));
-@@ -228,7 +245,17 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
+@@ -228,7 +251,17 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
  
                          texVal@{i} = lerp(texVal@{i}, blendVal@{i}, maskVal@{i}.a);
                      @else
@@ -1130,7 +1398,7 @@ index 3025a112..65d968f9 100644
                      @end
                  } else {
                      texVal@{i} = g_texture@{i}.Sample(g_sampler@{i}, tc@{i});
-@@ -299,7 +326,18 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
+@@ -299,7 +332,18 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
      @end
  
      @if(o_texture_edge && o_alpha)
@@ -1150,6 +1418,17 @@ index 3025a112..65d968f9 100644
      @end
  
      texel = WRAP(texel, -0.51, 1.51);
+@@ -319,6 +363,10 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
+         texel.rgb = lerp(texel.rgb, new_texel, input.grayscale.a);
+     @end
+ 
++    @if(o_m4_emissive)
++        texel.rgb *= m4_emissive;
++    @end
++
+     @if(o_alpha && o_noise)
+         float2 coords = screenSpace.xy * noise_scale;
+         texel.a *= round(saturate(random(float3(floor(coords), noise_frame)) + texel.a - 0.5));
 diff --git a/src/libultraship/bridge/aspectbridge.cpp b/src/libultraship/bridge/aspectbridge.cpp
 new file mode 100644
 index 00000000..7455f650

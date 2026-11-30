@@ -27,6 +27,21 @@ struct M4RenderSettings {
     int32_t decalDepthBias = 16;
     float decalSlopeBiasPer240p = 1.0f; // slope-scaled bias = this * renderTargetHeight / 240
 
+    // M4.2 "remake" lighting. Every term is computed per pixel in the Fast3D pixel shader, before the colour
+    // combiner, so the N64 2-cycle combiner itself is untouched (it only sees a better SHADE input).
+    bool perPixelLighting = false;  // RSP directional lights re-evaluated per pixel on lit (actor) geometry
+    bool hemiLight = false;         // sky/ground hemisphere + sun term on scenery (outdoors), from EnvLightSettings
+    bool dynamicLights = false;     // per-pixel point lights (lightCtx + dedicated sources) on scenery and actors
+    uint32_t maxPointLights = 8;    // 8 (Perf) / 32 (Ultra)
+    float pointLightGain = 1.6f;    // HDR strength of point lights (> 1 feeds the bloom on bright surfaces)
+    bool shadows = false;           // real-time sun / key-light shadow map
+    uint32_t shadowResolution = 1024;
+    bool shadowPoisson = false;     // false: PCF 3x3 (9 taps), true: Poisson disc 16 taps
+    float shadowStrength = 0.55f;   // fraction of the key light removed in full shadow
+    bool exponentialFog = false;    // per-pixel exponential fog replacing the per-vertex linear N64 fog
+    float fogDensity = 1.6f;        // exponential shaping of the N64 fog range
+    bool filmicTonemap = false;     // mild S-curve + AgX shoulder instead of identity-below-knee
+
     // Test hooks: never enabled by a profile.
     bool testHudBackdrop = false;   // at the pre-HUD marker the 3D image is replaced by a constant colour
 };

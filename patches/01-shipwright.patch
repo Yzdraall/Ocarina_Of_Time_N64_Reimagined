@@ -1199,18 +1199,46 @@ index b685fa0ae..63e8f297b 100644
              if (gKaleidoMgrCurOvl == kaleidoScopeOvl) {
                  sKaleidoScopeDrawFunc(play);
              }
+diff --git a/soh/src/code/z_lights.c b/soh/src/code/z_lights.c
+index da5e0e905..a6874ad5e 100644
+--- a/soh/src/code/z_lights.c
++++ b/soh/src/code/z_lights.c
+@@ -7,6 +7,7 @@
+ #include "soh/frame_interpolation.h"
+ #include "soh/OTRGlobals.h"
+ #include "soh/Enhancements/savestate_serialize.h"
++#include "gpu/M4Lighting.h"
+ 
+ #define LIGHTS_BUFFER_SIZE 32
+ //#define LIGHTS_BUFFER_SIZE 1024 // Kill me
+@@ -111,6 +112,12 @@ void Lights_BindPoint(Lights* lights, LightParams* params, Vec3f* vec) {
+     f32 scale;
+     Light* light;
+ 
++    // M4.2: point lights are evaluated per pixel by the renderer on actors too; binding them here as RSP
++    // directional lights would light the actor twice.
++    if (OotM4_DynamicLightsActive()) {
++        return;
++    }
++
+     if (vec != NULL) {
+         xDiff = params->point.x - vec->x;
+         yDiff = params->point.y - vec->y;
 diff --git a/soh/src/code/z_play.c b/soh/src/code/z_play.c
-index 729edd0e2..c53e327f1 100644
+index 729edd0e2..8bd6e8b48 100644
 --- a/soh/src/code/z_play.c
 +++ b/soh/src/code/z_play.c
-@@ -1,5 +1,6 @@
+@@ -1,5 +1,9 @@
  #include "global.h"
  #include "vt.h"
 +#include "gpu/M4Gbi.h"
++#include "gpu/M4Lighting.h"
++
++void OotM4_CollectFrameLights(PlayState* play);
  
  #include <string.h>
  
-@@ -13,6 +14,8 @@
+@@ -13,6 +17,8 @@
  #include "soh/ResourceManagerHelpers.h"
  #include "soh/SaveManager.h"
  #include "soh/framebuffer_effects.h"
@@ -1219,15 +1247,16 @@ index 729edd0e2..c53e327f1 100644
  
  #include <time.h>
  #include <assert.h>
-@@ -198,6 +201,7 @@ void Play_Destroy(GameState* thisx) {
+@@ -198,6 +204,8 @@ void Play_Destroy(GameState* thisx) {
      PlayState* play = (PlayState*)thisx;
      Player* player = GET_PLAYER(play);
  
 +    GfxSetForcedAspectRatio(0.0f);
++    OotM4_ClearFrameLighting(); // M4.2: no scene lighting outside of Play
      GameInteractor_ExecuteOnPlayDestroy();
  
      play->state.gfxCtx->callback = NULL;
-@@ -637,6 +641,8 @@ void Play_Init(GameState* thisx) {
+@@ -637,6 +645,8 @@ void Play_Init(GameState* thisx) {
      gSaveContext.ship.stats.roomNum = gPlayState->roomCtx.curRoom.num;
      // #endregion
  
@@ -1236,7 +1265,7 @@ index 729edd0e2..c53e327f1 100644
  #if 0
      if (R_USE_DEBUG_CUTSCENE) {
          static u64 sDebugCutsceneScriptBuf[0xA00];
-@@ -1286,7 +1292,34 @@ skip:
+@@ -1286,7 +1296,34 @@ skip:
  
  void Play_DrawOverlayElements(PlayState* play) {
      if ((play->pauseCtx.state != 0) || (play->pauseCtx.debugState != 0)) {
@@ -1271,7 +1300,7 @@ index 729edd0e2..c53e327f1 100644
      }
  
      if (gSaveContext.gameMode == GAMEMODE_NORMAL) {
-@@ -1305,27 +1338,16 @@ void Play_Draw(PlayState* play) {
+@@ -1305,27 +1342,18 @@ void Play_Draw(PlayState* play) {
      Lights* sp228;
      Vec3f sp21C;
  
@@ -1293,7 +1322,8 @@ index 729edd0e2..c53e327f1 100644
 -        recapturePauseBuffer = true;
 -    }
 -    // #endregion
--
++    OotM4_CollectFrameLights(play); // M4.2: environment, point lights and dedicated sources of this tick
+ 
      OPEN_DISPS(gfxCtx);
  
 +    // Rooms drawn on a pre-rendered 4:3 background (mesh type 1: Market, alleys, shops) are pillarboxed: a wider
@@ -1307,7 +1337,7 @@ index 729edd0e2..c53e327f1 100644
      gSegments[4] = VIRTUAL_TO_PHYSICAL(play->objectCtx.status[play->objectCtx.mainKeepIndex].segment);
      gSegments[5] = VIRTUAL_TO_PHYSICAL(play->objectCtx.status[play->objectCtx.subKeepIndex].segment);
      gSegments[2] = VIRTUAL_TO_PHYSICAL(play->sceneSegment);
-@@ -1348,6 +1370,10 @@ void Play_Draw(PlayState* play) {
+@@ -1348,6 +1376,10 @@ void Play_Draw(PlayState* play) {
  
      Gfx_SetupFrame(gfxCtx, 0, 0, 0);
  
@@ -1318,7 +1348,7 @@ index 729edd0e2..c53e327f1 100644
      if ((HREG(80) != 10) || (HREG(82) != 0)) {
          GameInteractor_ExecuteOnPlayDrawBegin();
  
-@@ -1428,29 +1454,11 @@ void Play_Draw(PlayState* play) {
+@@ -1428,29 +1460,11 @@ void Play_Draw(PlayState* play) {
  
          PreRender_SetValues(&play->pauseBgPreRender, SCREEN_WIDTH, SCREEN_HEIGHT, gfxCtx->curFrameBuffer, gZBuffer);
  
@@ -1350,7 +1380,7 @@ index 729edd0e2..c53e327f1 100644
  
          if ((HREG(80) != 10) || (HREG(83) != 0)) {
              if (play->skyboxId && (play->skyboxId != SKYBOX_UNSET_1D) && !play->envCtx.skyboxDisabled) {
-@@ -1560,36 +1568,14 @@ void Play_Draw(PlayState* play) {
+@@ -1560,36 +1574,14 @@ void Play_Draw(PlayState* play) {
              DebugDisplay_DrawObjects(play);
          }
  
@@ -1389,7 +1419,7 @@ index 729edd0e2..c53e327f1 100644
              OVERLAY_DISP = gfxP;
              play->unk_121C7 = 2;
              SREG(33) |= 1;
-@@ -1679,6 +1665,7 @@ void Play_Main(GameState* thisx) {
+@@ -1679,6 +1671,7 @@ void Play_Main(GameState* thisx) {
  
      if ((HREG(80) != 10) || (HREG(81) != 0)) {
          Play_Update(play);

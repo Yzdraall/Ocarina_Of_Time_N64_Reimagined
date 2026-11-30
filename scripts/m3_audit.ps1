@@ -1,12 +1,15 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     # Binary measured as the "before" state (same --mod-test=m3 harness, previous interpolation/culling code).
     [Parameter(Mandatory = $true)][string]$Before,
     # Binary under test.
     [Parameter(Mandatory = $true)][string]$After,
     [string]$Out = '',
-    [string]$CaptureRoot = ''
+    [string]$CaptureRoot = '',
+    # Hard wall-clock limit per soh.exe launch (a blocking popup is killed, exit 124).
+    [int]$TimeoutSec = 180
 )
+. (Join-Path $PSScriptRoot 'SohProcess.ps1')
 
 # M3 audit: runs --mod-test=m3 (every reference scene at 20/60/120/240 Hz, teleport and scene-change cut tests,
 # Hor+ edge-actor test at 16:9 and 21:9, pre-rendered room pillarbox, 20-room leak test at 120 Hz) on both binaries
@@ -34,10 +37,9 @@ function Invoke-M3([string]$label, [string]$exe, [string[]]$extraArgs = @()) {
     if (Test-Path -LiteralPath $harnessJson) { Remove-Item -LiteralPath $harnessJson -Force }
     $log = Join-Path ([IO.Path]::GetTempPath()) "oot_m3_audit_$label.log"
     try {
-        # soh.exe is a GUI-subsystem binary: piping its output makes PowerShell wait for it and set $LASTEXITCODE.
-        & $exe --mod-test=m3 --headless-bench "--capture-dir=$capDir" @extraArgs 2>&1 | ForEach-Object { "$_" } |
-            Out-File -LiteralPath $log -Encoding utf8
-        $code = $LASTEXITCODE
+        # 180 s hard timeout: a blocking popup must not hang the audit.
+        $code = (Invoke-SohTimed -Exe $exe -Log $log -TimeoutSec $TimeoutSec -WorkingDirectory $repoRoot `
+            -Arguments (@('--mod-test=m3', '--headless-bench', "--capture-dir=$capDir") + $extraArgs)).ExitCode
     } finally {
         Copy-Item -LiteralPath $configBackup -Destination $config -Force
     }

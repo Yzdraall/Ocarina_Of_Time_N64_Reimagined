@@ -30,11 +30,22 @@ M4RenderSettings DefaultM4SettingsForActiveProfile() noexcept {
     s.tonemap = s.hdrScene && toggles.tonemapping && cfg.tonemap != TonemapOperator::None;
     s.bloom = s.tonemap;
     s.cas = s.hdrScene && cfg.id == HardwareProfileId::Ultra;
+    // M4.2: the remake lighting needs the HDR scene (point lights and the sun go above 1.0).
+    s.perPixelLighting = s.hdrScene && toggles.perPixelLighting;
+    s.hemiLight = s.perPixelLighting;
+    s.dynamicLights = s.hdrScene && toggles.dynamicPointLights && cfg.maxDynamicPointLights > 0;
+    s.maxPointLights = cfg.maxDynamicPointLights;
+    s.shadows = s.hdrScene && toggles.shadowMapping && cfg.shadowMapResolution > 0;
+    s.shadowResolution = cfg.shadowMapResolution;
+    s.shadowPoisson = cfg.enableShadowPcf;
+    s.exponentialFog = s.hdrScene && toggles.atmosphericFog;
+    s.filmicTonemap = s.tonemap;
     return s;
 }
 
 // OOT_M4="key=value,..." adjusts the profile values (testing and A/B captures without a rebuild).
-// Keys: rz, hdr, msaa, a2c, aniso, mips, bloom, tonemap, cas, knee, threshold, intensity, emissive, backdrop.
+// Keys: rz, hdr, msaa, a2c, aniso, mips, bloom, tonemap, cas, knee, threshold, intensity, emissive, backdrop,
+// light, hemi, dyn, points, pointgain, shadows, shadowres, poisson, shadowk, fog, fogk, filmic.
 void ApplyM4EnvOverrides(M4RenderSettings& s) noexcept {
     static const std::string env = [] {
         const char* v = std::getenv("OOT_M4");
@@ -69,6 +80,18 @@ void ApplyM4EnvOverrides(M4RenderSettings& s) noexcept {
         else if (k == "intensity") s.bloomIntensity = static_cast<float>(v);
         else if (k == "emissive") s.emissiveGain = static_cast<float>(v);
         else if (k == "backdrop") s.testHudBackdrop = b;
+        else if (k == "light") s.perPixelLighting = b;
+        else if (k == "hemi") s.hemiLight = b;
+        else if (k == "dyn") s.dynamicLights = b;
+        else if (k == "points") s.maxPointLights = static_cast<uint32_t>(v < 0.0 ? 0.0 : (v > 32.0 ? 32.0 : v));
+        else if (k == "pointgain") s.pointLightGain = static_cast<float>(v);
+        else if (k == "shadows") s.shadows = b;
+        else if (k == "shadowres") s.shadowResolution = static_cast<uint32_t>(v < 256.0 ? 256.0 : v);
+        else if (k == "poisson") s.shadowPoisson = b;
+        else if (k == "shadowk") s.shadowStrength = static_cast<float>(v);
+        else if (k == "fog") s.exponentialFog = b;
+        else if (k == "fogk") s.fogDensity = static_cast<float>(v);
+        else if (k == "filmic") s.filmicTonemap = b;
     }
 }
 

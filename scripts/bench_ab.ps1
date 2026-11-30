@@ -16,8 +16,11 @@ param(
     [double]$SplitTolerancePct = 10.0,
     # Optional engine settings forced for every run of every candidate, e.g. to compare binaries with identical
     # settings when one of them ships different defaults: 'gEnhancements.DisableLOD=0,gEnhancements.Foo=1'.
-    [string]$ConfigCVars = ''
+    [string]$ConfigCVars = '',
+    # Hard wall-clock limit per soh.exe launch (a blocking popup is killed, exit 124).
+    [int]$TimeoutSec = 180
 )
+. (Join-Path $PSScriptRoot 'SohProcess.ps1')
 
 # Interleaved A/B benchmark: runs every binary with the same --mod-test=m1 measurement path
 # (identical scene list, warmup and sampling in M1 and M2 builds), alternating binaries on each
@@ -91,8 +94,9 @@ try {
             Reset-EngineConfig
             foreach ($p in $envPairs) { [Environment]::SetEnvironmentVariable($p[0], $p[1], 'Process') }
             try {
-                $null = & $exe --mod-test=m1 --headless-bench "--capture-dir=$capDir" 2>&1 | ForEach-Object { $_ }
-                $code = $LASTEXITCODE
+                $runLogFile = Join-Path ([IO.Path]::GetTempPath()) "oot_bench_ab_$label.log"
+                $code = (Invoke-SohTimed -Exe $exe -Log $runLogFile -TimeoutSec $TimeoutSec -WorkingDirectory $repoRoot `
+                    -Arguments @('--mod-test=m1', '--headless-bench', "--capture-dir=$capDir")).ExitCode
             } finally {
                 foreach ($p in $envPairs) { [Environment]::SetEnvironmentVariable($p[0], $null, 'Process') }
             }

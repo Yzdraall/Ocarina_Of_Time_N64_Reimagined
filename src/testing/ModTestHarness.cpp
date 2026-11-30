@@ -5,6 +5,8 @@
 #include "gpu/ShaderDiskCache.h"
 #include "gpu/M4PostFx.h"
 #include "gpu/M4Settings.h"
+#include "gpu/M4Emissive.h"
+#include "gpu/M4Diagnostics.h"
 #include "testing/PerfMetrics.h"
 #include "testing/PngCapture.h"
 
@@ -32,6 +34,9 @@
 #include "soh/frame_interpolation.h"
 
 #include <cmath>
+#include <cctype>
+#include <cstring>
+#include "gpu/M4PostFx.h"
 
 extern "C" {
 #include "global.h"
@@ -99,6 +104,68 @@ constexpr int32_t kM3PrerenderedEntrances[] = {
     ENTR_HAPPY_MASK_SHOP_0,
 };
 
+// M4: extra deterministic captures (scene frame kCaptureSceneGameplayFrame after Play_Init, like the reference
+// scenes) taken with per-task render settings, then compared in-process.
+enum class M4Variant : uint8_t {
+    Profile,        // active profile settings
+    ForwardZ,       // same, but forward depth (decal / ZMODE_DEC check against Reversed-Z)
+    BackdropPost,   // 3D replaced by a constant colour at the pre-HUD marker, post-process on
+    BackdropNoPost, // same, bloom / tonemap / CAS off: the HUD must be identical
+};
+
+struct M4TaskSpec {
+    const char* name;
+    int32_t entrance;
+    uint8_t linkAge;
+    uint8_t tunic;
+    uint32_t windowWidth;
+    M4Variant variant;
+};
+
+constexpr uint32_t kM4WindowHeight = 720;
+constexpr M4TaskSpec kM4Tasks[] = {
+    { "prime_kokiri", ENTR_KOKIRI_FOREST_0, LINK_AGE_CHILD, EQUIP_VALUE_TUNIC_KOKIRI, 1280, M4Variant::Profile },
+    { "zdec_kokiri_reversed", ENTR_KOKIRI_FOREST_0, LINK_AGE_CHILD, EQUIP_VALUE_TUNIC_KOKIRI, 1280, M4Variant::Profile },
+    { "zdec_kokiri_forward", ENTR_KOKIRI_FOREST_0, LINK_AGE_CHILD, EQUIP_VALUE_TUNIC_KOKIRI, 1280, M4Variant::ForwardZ },
+    { "hud_kokiri_post", ENTR_KOKIRI_FOREST_0, LINK_AGE_CHILD, EQUIP_VALUE_TUNIC_KOKIRI, 1280, M4Variant::BackdropPost },
+    { "hud_kokiri_nopost", ENTR_KOKIRI_FOREST_0, LINK_AGE_CHILD, EQUIP_VALUE_TUNIC_KOKIRI, 1280,
+      M4Variant::BackdropNoPost },
+    { "prime_fire", ENTR_FIRE_TEMPLE_ENTRANCE, LINK_AGE_ADULT, EQUIP_VALUE_TUNIC_GORON, 1280, M4Variant::Profile },
+    { "zdec_fire_reversed", ENTR_FIRE_TEMPLE_ENTRANCE, LINK_AGE_ADULT, EQUIP_VALUE_TUNIC_GORON, 1280, M4Variant::Profile },
+    { "zdec_fire_forward", ENTR_FIRE_TEMPLE_ENTRANCE, LINK_AGE_ADULT, EQUIP_VALUE_TUNIC_GORON, 1280, M4Variant::ForwardZ },
+    { "prime_market", ENTR_MARKET_SOUTH_EXIT, LINK_AGE_CHILD, EQUIP_VALUE_TUNIC_KOKIRI, 1280, M4Variant::Profile },
+    { "hud_market_post", ENTR_MARKET_SOUTH_EXIT, LINK_AGE_CHILD, EQUIP_VALUE_TUNIC_KOKIRI, 1280, M4Variant::BackdropPost },
+    { "hud_market_nopost", ENTR_MARKET_SOUTH_EXIT, LINK_AGE_CHILD, EQUIP_VALUE_TUNIC_KOKIRI, 1280,
+      M4Variant::BackdropNoPost },
+    { "back_alley", ENTR_BACK_ALLEY_DAY_0, LINK_AGE_CHILD, EQUIP_VALUE_TUNIC_KOKIRI, 1280, M4Variant::Profile },
+    { "market_21x9", ENTR_MARKET_SOUTH_EXIT, LINK_AGE_CHILD, EQUIP_VALUE_TUNIC_KOKIRI, 1680, M4Variant::Profile },
+};
+
+struct M4TaskResult {
+    bool valid = false;
+    uint32_t width = 0, height = 0;
+    std::vector<uint8_t> rgba;
+    float aspect = 0.0f;
+    int32_t roomShape = -1;
+    bool prerendered = false;
+    uint32_t sceneTargetWidth = 0, sceneTargetHeight = 0;
+    uint32_t captureFrame = 0;
+};
+
+struct ImageDiff {
+    bool comparable = false;
+    uint64_t pixels = 0;
+    uint64_t differing = 0;    // any channel differs
+    uint64_t significant = 0;  // max channel delta > 16
+    uint32_t maxDelta = 0;
+};
+
+// Leak test: a warm-up cycle fills every cache (textures + mips, shaders, render targets), then the steady-state
+// cycle must not grow. Both cycles visit the same rooms in the same order.
+constexpr uint32_t kStressRoomsPerCycle = 20;
+constexpr int64_t kSteadyStateMaxBytes = 4LL * 1024LL * 1024LL;
+constexpr int64_t kTotalMaxBytes = 24LL * 1024LL * 1024LL;
+
 enum class HarnessPhase {
     Inactive = 0,
     M0Verify,
@@ -109,6 +176,7 @@ enum class HarnessPhase {
     M3SceneCut,
     M3Culling,
     M3Prerendered,
+    M4Captures,
     RoomStressTest,
     Done,
     Failed,
@@ -188,10 +256,16 @@ struct HarnessState {
 
     // 20-room consecutive load/unload leak test
     uint32_t stressCycle = 0;
-    static constexpr uint32_t kTotalStressRooms = 20;
-    uint64_t stressBaselineBytes = 0; // Measured after warm-up room 5
-    uint64_t stressEndBytes = 0;
-    int64_t stressDeltaBytes = 0;
+    static constexpr uint32_t kTotalStressRooms = 2 * kStressRoomsPerCycle;
+    uint64_t stressBaselineBytes = 0; // Measured at room 5 of the warm-up cycle
+    uint64_t stressMidBytes = 0;      // End of the warm-up cycle
+    uint64_t stressEndBytes = 0;      // End of the steady-state cycle (same room as stressMidBytes)
+    int64_t stressDeltaBytes = 0;     // total: end - baseline
+    int64_t stressSteadyBytes = 0;    // steady state: end - mid
+    double stressSlopeBytesPerRoom = 0.0; // least-squares slope over the steady-state cycle
+    std::vector<uint64_t> stressBytes;    // private bytes at each room
+    oot::gpu::M4LiveResources stressMidLive{}, stressEndLive{};
+    bool stressLiveOk = true;
     bool stressPassed = false;
     bool determinism20HzOk = true;
 
@@ -205,6 +279,12 @@ struct HarnessState {
     M3PrerenderedTest m3Prerendered{};
     bool m3CullCaptureArmed = false;
     float m3EulerReplayMaxError = -1.0f; // measured once, at the first Play_Init
+
+    // M4
+    size_t m4TaskIndex = 0;
+    bool m4CaptureArmed = false;
+    std::vector<M4TaskResult> m4Results;
+    oot::gpu::M4RenderSettings m4BaseSettings{};
 
     bool shouldExit = false;
     int exitCode = 0;
@@ -291,6 +371,10 @@ bool ArmActiveFramebufferCapture() {
     return true;
 }
 
+// Pixels of the last capture (M4 compares captures in-process).
+std::vector<uint8_t> g_lastCaptureRgba;
+uint32_t g_lastCaptureW = 0, g_lastCaptureH = 0;
+
 bool CaptureActiveFramebufferToPng(const std::string& path, double& outMean, double& outStdDev,
                                    float* outAspect = nullptr) {
     auto ctx = Ship::Context::GetRawInstance();
@@ -342,7 +426,11 @@ bool CaptureActiveFramebufferToPng(const std::string& path, double& outMean, dou
     if (!oot::testing::WriteRgba8Png(path, w, h, rgba.data())) {
         return false;
     }
-    return oot::testing::ValidateCapturedRgba8Image(w, h, rgba.data(), outMean, outStdDev);
+    const bool ok = oot::testing::ValidateCapturedRgba8Image(w, h, rgba.data(), outMean, outStdDev);
+    g_lastCaptureRgba = std::move(rgba);
+    g_lastCaptureW = w;
+    g_lastCaptureH = h;
+    return ok;
 }
 
 void WriteScenesJson(std::ofstream& out) {
@@ -370,11 +458,26 @@ void WriteScenesJson(std::ofstream& out) {
         out << "    }" << (i + 1 < g_harness.sceneResults.size() ? "," : "") << "\n";
     }
     out << "  ],\n";
+    const auto& ml = g_harness.stressMidLive;
+    const auto& el = g_harness.stressEndLive;
     out << "  \"room_cycle_leak_test\": {\n";
     out << "    \"rooms_tested\": " << HarnessState::kTotalStressRooms << ",\n";
+    out << "    \"rooms_per_cycle\": " << kStressRoomsPerCycle << ",\n";
     out << "    \"warmup_private_bytes\": " << g_harness.stressBaselineBytes << ",\n";
+    out << "    \"mid_private_bytes\": " << g_harness.stressMidBytes << ",\n";
     out << "    \"end_private_bytes\": " << g_harness.stressEndBytes << ",\n";
     out << "    \"delta_bytes\": " << g_harness.stressDeltaBytes << ",\n";
+    out << "    \"steady_state_delta_bytes\": " << g_harness.stressSteadyBytes << ",\n";
+    out << "    \"steady_state_slope_bytes_per_room\": " << g_harness.stressSlopeBytesPerRoom << ",\n";
+    out << "    \"live_objects_mid\": { \"textures\": " << ml.textures << ", \"texture_bytes\": " << ml.textureBytes
+        << ", \"samplers\": " << ml.samplers << ", \"shader_programs\": " << ml.shaderPrograms
+        << ", \"framebuffers\": " << ml.framebuffers << ", \"gpu_local_bytes\": " << ml.gpuLocalBytes
+        << ", \"gpu_nonlocal_bytes\": " << ml.gpuNonLocalBytes << " },\n";
+    out << "    \"live_objects_end\": { \"textures\": " << el.textures << ", \"texture_bytes\": " << el.textureBytes
+        << ", \"samplers\": " << el.samplers << ", \"shader_programs\": " << el.shaderPrograms
+        << ", \"framebuffers\": " << el.framebuffers << ", \"gpu_local_bytes\": " << el.gpuLocalBytes
+        << ", \"gpu_nonlocal_bytes\": " << el.gpuNonLocalBytes << " },\n";
+    out << "    \"live_objects_stable\": " << (g_harness.stressLiveOk ? "true" : "false") << ",\n";
     out << "    \"passed\": " << (g_harness.stressPassed ? "true" : "false") << "\n";
     out << "  }\n";
 }
@@ -429,14 +532,38 @@ void PrintM4PostStats() {
                 m4.cas ? 1 : 0, static_cast<unsigned long long>(st.compositesPreHud),
                 static_cast<unsigned long long>(st.compositesEndFrame), static_cast<unsigned long long>(st.sceneCopies),
                 static_cast<unsigned long long>(st.targetCreations));
+    if (auto ctx = Ship::Context::GetRawInstance()) {
+        if (auto wnd = std::dynamic_pointer_cast<Fast::Fast3dWindow>(ctx->GetWindow())) {
+            if (auto interp = wnd->GetInterpreterWeak().lock()) {
+                if (auto* rapi = dynamic_cast<Fast::GfxRenderingAPIDX11*>(interp->GetCurrentRenderingAPI())) {
+                    const Fast::GfxRenderingAPIDX11::M4DepthStats depthStats = rapi->mM4DepthStats;
+                    using ull = unsigned long long;
+                    std::printf("Pixel depth queries: sync=%llu async exact=%llu nearest=%llu far=%llu ring_waits=%llu\n",
+                                static_cast<ull>(depthStats.sync), static_cast<ull>(depthStats.exact),
+                                static_cast<ull>(depthStats.nearest), static_cast<ull>(depthStats.farFallback),
+                                static_cast<ull>(depthStats.blocked));
+                }
+            }
+        }
+    }
 }
 
 void PrintLeakAndDeterminism() {
     PrintM4PostStats();
-    std::printf("20-Room Leak Test: warmup=%llu B, end=%llu B, delta=%lld B -> %s\n",
-                static_cast<unsigned long long>(g_harness.stressBaselineBytes),
-                static_cast<unsigned long long>(g_harness.stressEndBytes),
-                static_cast<long long>(g_harness.stressDeltaBytes), g_harness.stressPassed ? "PASS" : "FAIL");
+    const auto& ml = g_harness.stressMidLive;
+    const auto& el = g_harness.stressEndLive;
+    std::printf("Room-Cycle Leak Test (%u warm-up + %u steady rooms): total=%+.1f MB (<= %.0f), steady=%+.2f MB "
+                "(<= %.0f), slope=%+.3f MB/room -> %s\n",
+                kStressRoomsPerCycle, kStressRoomsPerCycle, g_harness.stressDeltaBytes / 1048576.0,
+                kTotalMaxBytes / 1048576.0, g_harness.stressSteadyBytes / 1048576.0,
+                kSteadyStateMaxBytes / 1048576.0, g_harness.stressSlopeBytesPerRoom / 1048576.0,
+                g_harness.stressPassed ? "PASS" : "FAIL");
+    std::printf("  live objects mid->end: textures %u->%u (%.1f->%.1f MB), samplers %u->%u, programs %u->%u, "
+                "framebuffers %u->%u, gpu local %.1f->%.1f MB, non-local %.1f->%.1f MB -> %s\n",
+                ml.textures, el.textures, ml.textureBytes / 1048576.0, el.textureBytes / 1048576.0, ml.samplers,
+                el.samplers, ml.shaderPrograms, el.shaderPrograms, ml.framebuffers, el.framebuffers,
+                ml.gpuLocalBytes / 1048576.0, el.gpuLocalBytes / 1048576.0, ml.gpuNonLocalBytes / 1048576.0,
+                el.gpuNonLocalBytes / 1048576.0, g_harness.stressLiveOk ? "STABLE" : "GROWING");
     std::printf("20 Hz Simulation Invariant (R_UPDATE_RATE == 3): %s\n", g_harness.determinism20HzOk ? "PASS" : "FAIL");
 }
 
@@ -1024,6 +1151,271 @@ void M3PrerenderedStep(PlayState* play) {
     g_harness.pendingSceneTransition = true;
 }
 
+Fast::GfxRenderingAPIDX11* ActiveDx11() {
+    const auto interp = ActiveInterpreter();
+    return interp ? dynamic_cast<Fast::GfxRenderingAPIDX11*>(interp->GetCurrentRenderingAPI()) : nullptr;
+}
+
+oot::gpu::M4LiveResources QueryLive() {
+    auto* rapi = ActiveDx11();
+    return rapi ? rapi->M4QueryLiveResources() : oot::gpu::M4LiveResources{};
+}
+
+bool IsM4() {
+    return g_harness.args.suite == oot::cli::ModTestSuite::M4;
+}
+
+ImageDiff CompareImages(const M4TaskResult& a, const M4TaskResult& b) {
+    ImageDiff d{};
+    if (!a.valid || !b.valid || a.width != b.width || a.height != b.height || a.rgba.size() != b.rgba.size()) {
+        return d;
+    }
+    d.comparable = true;
+    d.pixels = static_cast<uint64_t>(a.width) * a.height;
+    for (size_t i = 0; i + 3 < a.rgba.size(); i += 4) {
+        uint32_t m = 0;
+        for (int c = 0; c < 3; ++c) {
+            m = std::max<uint32_t>(m, static_cast<uint32_t>(std::abs(int(a.rgba[i + c]) - int(b.rgba[i + c]))));
+        }
+        if (m > 0) {
+            ++d.differing;
+        }
+        if (m > 16) {
+            ++d.significant;
+        }
+        d.maxDelta = std::max(d.maxDelta, m);
+    }
+    return d;
+}
+
+const M4TaskResult* FindM4Result(const char* name) {
+    for (size_t i = 0; i < std::size(kM4Tasks) && i < g_harness.m4Results.size(); ++i) {
+        if (std::strcmp(kM4Tasks[i].name, name) == 0) {
+            return &g_harness.m4Results[i];
+        }
+    }
+    return nullptr;
+}
+
+void StartM4Task(PlayState* play, size_t index) {
+    const M4TaskSpec& t = kM4Tasks[index];
+    oot::gpu::M4RenderSettings s = g_harness.m4BaseSettings;
+    switch (t.variant) {
+        case M4Variant::ForwardZ:
+            s.reversedZ = false;
+            break;
+        case M4Variant::BackdropPost:
+            s.testHudBackdrop = true;
+            break;
+        case M4Variant::BackdropNoPost:
+            s.testHudBackdrop = true;
+            s.bloom = false;
+            s.tonemap = false;
+            s.cas = false;
+            break;
+        default:
+            break;
+    }
+    oot::gpu::SetM4Overrides(s);
+    SetGameWindowWidth(t.windowWidth);
+    g_harness.m4TaskIndex = index;
+    g_harness.m4CaptureArmed = false;
+    g_harness.phase = HarnessPhase::M4Captures;
+    g_harness.phaseFrame = 0;
+    TriggerSceneTransition(play, t.entrance, t.linkAge, 0x8000, t.tunic);
+    g_harness.pendingSceneTransition = true;
+}
+
+void StartRoomStressTest(PlayState* play) {
+    g_harness.phase = HarnessPhase::RoomStressTest;
+    g_harness.stressCycle = 0;
+    g_harness.phaseFrame = 0;
+    g_harness.stressBytes.clear();
+    TriggerSceneTransition(play, kStressTestEntrances[0], LINK_AGE_CHILD, 0x8000, EQUIP_VALUE_TUNIC_KOKIRI);
+    g_harness.pendingSceneTransition = true;
+}
+
+void M4CaptureStep(PlayState* play) {
+    ++g_harness.phaseFrame;
+    const uint32_t sceneFrame = static_cast<uint32_t>(play->gameplayFrames) - g_harness.sceneInitGameplayFrame;
+    if (!g_harness.m4CaptureArmed) {
+        if (sceneFrame + 1 >= kCaptureSceneGameplayFrame) {
+            g_harness.m4CaptureArmed = ArmActiveFramebufferCapture();
+        }
+        return;
+    }
+    const M4TaskSpec& t = kM4Tasks[g_harness.m4TaskIndex];
+    M4TaskResult r{};
+    double mean = 0.0, stdDev = 0.0;
+    r.valid = CaptureActiveFramebufferToPng((g_harness.captureDir / (std::string(t.name) + ".png")).string(), mean,
+                                            stdDev, &r.aspect);
+    if (r.valid) {
+        r.rgba = g_lastCaptureRgba;
+        r.width = g_lastCaptureW;
+        r.height = g_lastCaptureH;
+    }
+    r.captureFrame = sceneFrame;
+    r.roomShape = CurrentRoomShape(play);
+    r.prerendered = IsPrerenderedRoom(play);
+    const auto st = oot::gpu::M4PostFx::Instance().Stats();
+    r.sceneTargetWidth = st.sceneWidth;
+    r.sceneTargetHeight = st.sceneHeight;
+    std::printf("[MOD-TEST][M4] Captured %s at scene frame %u (aspect %.3f, room shape %d, scene target %ux%u, "
+                "valid=%s)\n",
+                t.name, sceneFrame, r.aspect, r.roomShape, r.sceneTargetWidth, r.sceneTargetHeight,
+                r.valid ? "YES" : "NO");
+    g_harness.m4Results.push_back(std::move(r));
+
+    if (g_harness.m4TaskIndex + 1 < std::size(kM4Tasks)) {
+        StartM4Task(play, g_harness.m4TaskIndex + 1);
+    } else {
+        oot::gpu::ClearM4Overrides();
+        SetGameWindowWidth(1280);
+        StartRoomStressTest(play);
+    }
+}
+
+const char* D3D11DebugLayerStatus() {
+#ifdef _WIN32
+    HMODULE layer = LoadLibraryExW(L"d3d11sdklayers.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (layer == nullptr) {
+        return "SKIPPED_NO_SDK_LAYER";
+    }
+    FreeLibrary(layer);
+    return "AVAILABLE_NOT_ENABLED";
+#else
+    return "SKIPPED_NO_SDK_LAYER";
+#endif
+}
+
+struct M4Verdicts {
+    ImageDiff zdecKokiri, zdecFire, hudKokiri, hudMarket;
+    bool zdecKokiriOk = false, zdecFireOk = false, hudKokiriOk = false, hudMarketOk = false, hudApplicable = true;
+    bool zdec = false, hud = false, backAlley = false, market21x9 = false, emissive = false, captures = false;
+    bool postReady = false, all = false;
+};
+
+M4Verdicts EvaluateM4(bool allCapturesValid, bool capturesDeterministic) {
+    M4Verdicts v{};
+    auto diff = [](const char* a, const char* b) {
+        const M4TaskResult* ra = FindM4Result(a);
+        const M4TaskResult* rb = FindM4Result(b);
+        return (ra && rb) ? CompareImages(*ra, *rb) : ImageDiff{};
+    };
+    v.zdecKokiri = diff("zdec_kokiri_reversed", "zdec_kokiri_forward");
+    v.zdecFire = diff("zdec_fire_reversed", "zdec_fire_forward");
+    v.hudKokiri = diff("hud_kokiri_post", "hud_kokiri_nopost");
+    v.hudMarket = diff("hud_market_post", "hud_market_nopost");
+    // Reversed-Z must draw the same image as forward depth: a decal losing its bias (z-fighting, vanished blob
+    // shadows) costs hundreds of pixels; float rounding only flips isolated edge pixels.
+    auto zOk = [](const ImageDiff& d) { return d.comparable && d.significant * 5000 <= d.pixels; };
+    v.zdecKokiriOk = zOk(v.zdecKokiri);
+    v.zdecFireOk = zOk(v.zdecFire);
+    v.zdec = v.zdecKokiriOk && v.zdecFireOk;
+    v.hudApplicable = g_harness.m4BaseSettings.hdrScene;
+    auto hOk = [&](const ImageDiff& d) { return !v.hudApplicable || (d.comparable && d.differing == 0); };
+    v.hudKokiriOk = hOk(v.hudKokiri);
+    v.hudMarketOk = hOk(v.hudMarket);
+    v.hud = v.hudKokiriOk && v.hudMarketOk;
+    const M4TaskResult* alley = FindM4Result("back_alley");
+    v.backAlley = alley && alley->valid && alley->prerendered && std::fabs(alley->aspect - 4.0f / 3.0f) < 0.01f;
+    const M4TaskResult* m21 = FindM4Result("market_21x9");
+    v.market21x9 = m21 && m21->valid && std::fabs(m21->aspect - 1680.0f / kM4WindowHeight) < 0.01f &&
+                   (!g_harness.m4BaseSettings.hdrScene || m21->sceneTargetWidth == 1680);
+    const auto em = oot::gpu::GetEmissiveStats();
+    v.emissive = !g_harness.m4BaseSettings.hdrScene || em.effectTextures > 0;
+    v.postReady = !g_harness.m4BaseSettings.hdrScene || oot::gpu::M4PostFx::Instance().IsReady();
+    bool tasksValid = g_harness.m4Results.size() == std::size(kM4Tasks);
+    for (const auto& r : g_harness.m4Results) {
+        tasksValid = tasksValid && r.valid && r.captureFrame == kCaptureSceneGameplayFrame;
+    }
+    v.captures = allCapturesValid && capturesDeterministic && tasksValid;
+    v.all = v.zdec && v.hud && v.backAlley && v.market21x9 && v.emissive && v.captures && v.postReady &&
+            g_harness.stressPassed && g_harness.determinism20HzOk;
+    return v;
+}
+
+void WriteM4Json(const M4Verdicts& v) {
+    std::error_code ec;
+    std::filesystem::create_directories(g_harness.benchmarkJsonPath.parent_path(), ec);
+    std::ofstream out(g_harness.benchmarkJsonPath, std::ios::trunc);
+    if (!out) {
+        return;
+    }
+    const auto& m4 = g_harness.m4BaseSettings;
+    const auto em = oot::gpu::GetEmissiveStats();
+    auto diffJson = [&](const char* key, const ImageDiff& d) {
+        out << "    \"" << key << "\": { \"comparable\": " << (d.comparable ? "true" : "false")
+            << ", \"differing_pixels\": " << d.differing << ", \"significant_pixels\": " << d.significant
+            << ", \"max_delta\": " << d.maxDelta << " },\n";
+    };
+    const char* tag = std::getenv("OOT_M4_TAG");
+    out << "{\n";
+    out << "  \"milestone\": \"M4.1\",\n";
+    out << "  \"profile\": \"" << oot::core::GetActiveProfileConfig().name << "\",\n";
+    out << "  \"variant\": \"" << (tag ? tag : "profile") << "\",\n";
+    out << "  \"settings\": { \"reversed_z\": " << m4.reversedZ << ", \"hdr_scene\": " << m4.hdrScene
+        << ", \"msaa\": " << m4.sceneMsaa << ", \"a2c\": " << m4.alphaToCoverage << ", \"aniso\": " << m4.anisotropy
+        << ", \"mips\": " << m4.textureMips << ", \"bloom\": " << m4.bloom << ", \"tonemap\": " << m4.tonemap
+        << ", \"cas\": " << m4.cas << ", \"emissive_gain\": " << m4.emissiveGain << " },\n";
+    out << "  \"d3d11_debug_layer\": \"" << D3D11DebugLayerStatus() << "\",\n";
+    out << "  \"r_update_rate_20hz_invariant\": " << (g_harness.determinism20HzOk ? "true" : "false") << ",\n";
+    out << "  \"checks\": {\n";
+    diffJson("zmode_dec_kokiri", v.zdecKokiri);
+    diffJson("zmode_dec_fire_temple", v.zdecFire);
+    diffJson("hud_identical_kokiri", v.hudKokiri);
+    diffJson("hud_identical_market", v.hudMarket);
+    out << "    \"zmode_dec\": " << (v.zdec ? "true" : "false") << ",\n";
+    out << "    \"hud_identical\": " << (v.hudApplicable ? (v.hud ? "true" : "false") : "\"n/a\"") << ",\n";
+    out << "    \"back_alley_pillarbox\": " << (v.backAlley ? "true" : "false") << ",\n";
+    out << "    \"market_21x9\": " << (v.market21x9 ? "true" : "false") << ",\n";
+    out << "    \"emissive_textures\": { \"effects\": " << em.effectTextures << ", \"lava\": " << em.lavaTextures
+        << " },\n";
+    out << "    \"passed\": " << (v.all ? "true" : "false") << "\n";
+    out << "  },\n";
+    WriteScenesJson(out);
+    out << "}\n";
+}
+
+void PrintM4Summary(const M4Verdicts& v) {
+    const auto& m4 = g_harness.m4BaseSettings;
+    std::printf("\n=== M4.1 RENDER SUMMARY (%s%s%s) ===\n", oot::core::GetActiveProfileConfig().name,
+                std::getenv("OOT_M4_TAG") ? " / " : "", std::getenv("OOT_M4_TAG") ? std::getenv("OOT_M4_TAG") : "");
+    std::printf("Settings: rz=%d hdr=%d msaa=%u a2c=%d aniso=%u mips=%d bloom=%d tonemap=%d cas=%d emissive=%.2f\n",
+                m4.reversedZ, m4.hdrScene, m4.sceneMsaa, m4.alphaToCoverage, m4.anisotropy, m4.textureMips, m4.bloom,
+                m4.tonemap, m4.cas, m4.emissiveGain);
+    PrintScenesTable();
+    auto pd = [](const char* label, const ImageDiff& d, const char* verdict) {
+        std::printf("%s: differing=%llu significant(>16)=%llu max_delta=%u -> %s\n", label,
+                    static_cast<unsigned long long>(d.differing), static_cast<unsigned long long>(d.significant),
+                    d.maxDelta, verdict);
+    };
+    auto pf = [](bool ok) { return ok ? "PASS" : "FAIL"; };
+    const char* hudNa = "N/A (no HDR scene)";
+    pd("ZMODE_DEC kokiri_forest (Reversed-Z vs forward)", v.zdecKokiri, pf(v.zdecKokiriOk));
+    pd("ZMODE_DEC fire_temple   (Reversed-Z vs forward)", v.zdecFire, pf(v.zdecFireOk));
+    pd("HUD identical kokiri (backdrop, post ON vs OFF)", v.hudKokiri, v.hudApplicable ? pf(v.hudKokiriOk) : hudNa);
+    pd("HUD identical market (backdrop, post ON vs OFF)", v.hudMarket, v.hudApplicable ? pf(v.hudMarketOk) : hudNa);
+    const M4TaskResult* alley = FindM4Result("back_alley");
+    const M4TaskResult* m21 = FindM4Result("market_21x9");
+    std::printf("Back Alley pre-rendered pillarbox: aspect=%.3f room_shape=%d -> %s\n", alley ? alley->aspect : 0.0f,
+                alley ? alley->roomShape : -1, v.backAlley ? "PASS" : "FAIL");
+    std::printf("Market 21:9 (1680x720): aspect=%.3f scene_target=%ux%u -> %s\n", m21 ? m21->aspect : 0.0f,
+                m21 ? m21->sceneTargetWidth : 0, m21 ? m21->sceneTargetHeight : 0, v.market21x9 ? "PASS" : "FAIL");
+    const auto em = oot::gpu::GetEmissiveStats();
+    std::printf("Emissive textures tagged: effects=%u lava=%u -> %s\n", em.effectTextures, em.lavaTextures,
+                v.emissive ? "PASS" : "FAIL");
+    for (size_t i = 0; i < em.samples.size() && i < 24; ++i) {
+        std::printf("  %s\n", em.samples[i].c_str());
+    }
+    std::printf("D3D11 Debug Layer: %s\n", D3D11DebugLayerStatus());
+    std::printf("Captures valid & deterministic (frame %u): %s\n", kCaptureSceneGameplayFrame,
+                v.captures ? "PASS" : "FAIL");
+    PrintLeakAndDeterminism();
+    std::printf("M4.1: %s\n\n", v.all ? "PASS" : "FAIL");
+    std::fflush(stdout);
+}
+
 } // namespace
 
 extern "C" {
@@ -1053,8 +1445,22 @@ void OotModTest_InitFromArgs(int argc, char* argv[]) {
     g_harness.runtimeAssetsDir = g_harness.repoRoot / "runtime_assets";
 
     const bool isM2 = (g_harness.args.suite == oot::cli::ModTestSuite::M2);
-    const char* captureName = IsM3() ? "m3" : (isM2 ? "m2" : "m1");
-    const char* jsonName = IsM3() ? "m3_interpolated.json" : (isM2 ? "m2_optimized.json" : "m1_baseline.json");
+    const char* captureName = IsM4() ? "m4" : (IsM3() ? "m3" : (isM2 ? "m2" : "m1"));
+    std::string m4Json;
+    if (IsM4()) {
+        // One report per profile / variant: benchmarks/m4_<profile>[_<OOT_M4_TAG>].json
+        std::string prof = oot::core::GetActiveProfileConfig().name;
+        std::transform(prof.begin(), prof.end(), prof.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+        for (char& c : prof) {
+            if (c == ' ' || c == '_') {
+                c = '-';
+            }
+        }
+        const char* tag = std::getenv("OOT_M4_TAG");
+        m4Json = "m4_" + prof + (tag ? std::string("_") + tag : std::string()) + ".json";
+    }
+    const char* jsonName = IsM4() ? m4Json.c_str()
+                                  : (IsM3() ? "m3_interpolated.json" : (isM2 ? "m2_optimized.json" : "m1_baseline.json"));
     if (!g_harness.args.captureDir.empty()) {
         const std::filesystem::path cap(g_harness.args.captureDir);
         g_harness.captureDir = cap.is_absolute() ? cap : (g_harness.repoRoot / cap);
@@ -1175,6 +1581,12 @@ void OotModTest_OnPlayInit(void* playStatePtr) {
         g_harness.m3EulerReplayMaxError = VerifyEulerReplayEquivalence();
     }
     Rand_Seed(kHarnessRngSeed);
+    if (g_harness.phase == HarnessPhase::M4Captures) {
+        // M4 compares pairs of captures of the same scene (Reversed-Z vs forward, post on vs off): scrolling
+        // textures and rotating props animate from gameplayFrames, which is cumulative across scenes. Restart it
+        // so both captures of a pair see the same animation phase.
+        static_cast<PlayState*>(playStatePtr)->gameplayFrames = 0;
+    }
     g_harness.sceneInitGameplayFrame = static_cast<uint32_t>(static_cast<PlayState*>(playStatePtr)->gameplayFrames);
 }
 
@@ -1293,6 +1705,11 @@ void OotModTest_OnFrameComplete(void* playStatePtr, double totalFrameMs, double 
                 g_harness.phase = HarnessPhase::SceneWarmup;
                 g_harness.phaseFrame = 0;
                 g_harness.pendingSceneTransition = true;
+            } else if (IsM4()) {
+                oot::gpu::ClearM4Overrides();
+                g_harness.m4BaseSettings = oot::gpu::GetM4Settings();
+                g_harness.m4Results.clear();
+                StartM4Task(play, 0);
             } else if (g_harness.args.suite == oot::cli::ModTestSuite::M2) {
                 g_harness.phase = HarnessPhase::PauseVerify;
                 g_harness.phaseFrame = 0;
@@ -1377,6 +1794,10 @@ void OotModTest_OnFrameComplete(void* playStatePtr, double totalFrameMs, double 
         M3PrerenderedStep(play);
         return;
     }
+    if (g_harness.phase == HarnessPhase::M4Captures) {
+        M4CaptureStep(play);
+        return;
+    }
 
     if (g_harness.phase == HarnessPhase::RoomStressTest) {
         ++g_harness.phaseFrame;
@@ -1384,18 +1805,48 @@ void OotModTest_OnFrameComplete(void* playStatePtr, double totalFrameMs, double 
             return;
         }
 
+        const uint64_t roomBytes = oot::testing::PerfMetricsCollector::QueryProcessPrivateBytes();
+        g_harness.stressBytes.push_back(roomBytes);
         if (g_harness.stressCycle == 5) {
-            g_harness.stressBaselineBytes = oot::testing::PerfMetricsCollector::QueryProcessPrivateBytes();
+            g_harness.stressBaselineBytes = roomBytes;
+        }
+        if (g_harness.stressCycle + 1 == kStressRoomsPerCycle) {
+            g_harness.stressMidBytes = roomBytes;
+            g_harness.stressMidLive = QueryLive();
         }
 
         ++g_harness.stressCycle;
         if (g_harness.stressCycle >= HarnessState::kTotalStressRooms) {
-            g_harness.stressEndBytes = oot::testing::PerfMetricsCollector::QueryProcessPrivateBytes();
+            g_harness.stressEndBytes = roomBytes;
+            g_harness.stressEndLive = QueryLive();
             g_harness.stressDeltaBytes =
                 static_cast<int64_t>(g_harness.stressEndBytes) - static_cast<int64_t>(g_harness.stressBaselineBytes);
-            // Allow small bounded allocator fragmentation (< 16 MB across 15 full scene reloads)
-            constexpr int64_t kMaxBoundedDeltaBytes = 16LL * 1024LL * 1024LL;
-            g_harness.stressPassed = (g_harness.stressDeltaBytes <= kMaxBoundedDeltaBytes);
+            g_harness.stressSteadyBytes =
+                static_cast<int64_t>(g_harness.stressEndBytes) - static_cast<int64_t>(g_harness.stressMidBytes);
+            // Least-squares slope over the steady-state cycle (rooms kStressRoomsPerCycle .. end).
+            {
+                const size_t first = kStressRoomsPerCycle;
+                const size_t n = g_harness.stressBytes.size() > first ? g_harness.stressBytes.size() - first : 0;
+                double sx = 0, sy = 0, sxx = 0, sxy = 0;
+                for (size_t k = 0; k < n; ++k) {
+                    const double x = static_cast<double>(k);
+                    const double y = static_cast<double>(g_harness.stressBytes[first + k]);
+                    sx += x;
+                    sy += y;
+                    sxx += x * x;
+                    sxy += x * y;
+                }
+                const double den = n * sxx - sx * sx;
+                g_harness.stressSlopeBytesPerRoom = (n > 1 && den != 0.0) ? (n * sxy - sx * sy) / den : 0.0;
+            }
+            const auto& ml = g_harness.stressMidLive;
+            const auto& el = g_harness.stressEndLive;
+            // Same room at both samples: every live renderer object count must be back to (or below) its level.
+            g_harness.stressLiveOk = !ml.valid || (el.textures <= ml.textures && el.samplers <= ml.samplers &&
+                                                   el.shaderPrograms <= ml.shaderPrograms &&
+                                                   el.framebuffers <= ml.framebuffers);
+            g_harness.stressPassed = g_harness.stressSteadyBytes <= kSteadyStateMaxBytes &&
+                                     g_harness.stressDeltaBytes <= kTotalMaxBytes && g_harness.stressLiveOk;
 
             bool allCapturesValid = true;
             for (const auto& r : g_harness.sceneResults) {
@@ -1404,7 +1855,13 @@ void OotModTest_OnFrameComplete(void* playStatePtr, double totalFrameMs, double 
                 }
             }
 
-            if (IsM3()) {
+            if (IsM4()) {
+                const M4Verdicts verdicts = EvaluateM4(allCapturesValid, AllCapturesAtDeterministicFrame());
+                WriteM4Json(verdicts);
+                PrintM4Summary(verdicts);
+                g_harness.phase = verdicts.all ? HarnessPhase::Done : HarnessPhase::Failed;
+                g_harness.exitCode = verdicts.all ? 0 : 1;
+            } else if (IsM3()) {
                 const M3Verdicts verdicts = EvaluateM3();
                 WriteM3Json(verdicts);
                 PrintM3Summary(verdicts);
