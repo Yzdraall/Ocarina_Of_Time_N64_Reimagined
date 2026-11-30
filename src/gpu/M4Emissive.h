@@ -15,6 +15,8 @@ enum class EmissiveClass : uint8_t { None = 0, Effect, Lava, BlobShadow };
 
 // The interpreter sets the resource path of the texture being decoded around its upload (nullptr = unknown).
 void SetEmissiveUploadContext(const char* resourcePath) noexcept;
+// Resource path of the upload in progress ("" = unknown); also used by the PBR material lookup (M4.3).
+const std::string& GetUploadContextPath() noexcept;
 
 // Called by the backend with the decoded texels of the upload in progress.
 EmissiveClass ClassifyEmissiveUpload(const uint8_t* rgba, uint32_t width, uint32_t height) noexcept;

@@ -112,6 +112,10 @@ EmissiveClass ClassifyEmissivePath(const std::string& resourcePath) noexcept {
     return EmissiveClass::None;
 }
 
+const std::string& GetUploadContextPath() noexcept {
+    return g_context;
+}
+
 EmissiveClass ClassifyEmissiveUpload(const uint8_t* rgba, uint32_t width, uint32_t height) noexcept {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_context.empty()) {

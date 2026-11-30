@@ -40,12 +40,15 @@ M4RenderSettings DefaultM4SettingsForActiveProfile() noexcept {
     s.shadowPoisson = cfg.enableShadowPcf;
     s.exponentialFog = s.hdrScene && toggles.atmosphericFog;
     s.filmicTonemap = s.tonemap;
+    s.pbrMaterials = s.perPixelLighting;
+    s.hdAlbedo = s.pbrMaterials;
     return s;
 }
 
 // OOT_M4="key=value,..." adjusts the profile values (testing and A/B captures without a rebuild).
 // Keys: rz, hdr, msaa, a2c, aniso, mips, bloom, tonemap, cas, knee, threshold, intensity, emissive, backdrop,
-// light, hemi, dyn, points, pointgain, shadows, shadowres, poisson, shadowk, shadowdbg, fog, fogk, filmic.
+// light, hemi, dyn, points, pointgain, shadows, shadowres, poisson, shadowk, shadowdbg, fog, fogk, filmic,
+// pbr, hdalbedo, spec.
 void ApplyM4EnvOverrides(M4RenderSettings& s) noexcept {
     static const std::string env = [] {
         const char* v = std::getenv("OOT_M4");
@@ -93,6 +96,9 @@ void ApplyM4EnvOverrides(M4RenderSettings& s) noexcept {
         else if (k == "fog") s.exponentialFog = b;
         else if (k == "fogk") s.fogDensity = static_cast<float>(v);
         else if (k == "filmic") s.filmicTonemap = b;
+        else if (k == "pbr") s.pbrMaterials = b;
+        else if (k == "hdalbedo") s.hdAlbedo = b;
+        else if (k == "spec") s.specularGain = static_cast<float>(v);
     }
 }
 

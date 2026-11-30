@@ -2,6 +2,7 @@
 
 #include "cli/ModTestArgs.h"
 #include "core/HardwareProfiles.h"
+#include "gpu/M4Materials.h"
 #include "gpu/ShaderDiskCache.h"
 #include "gpu/M4PostFx.h"
 #include "gpu/M4Settings.h"
@@ -555,6 +556,15 @@ void PrintM4PostStats() {
                                 static_cast<ull>(ls.rejTris[0]), static_cast<ull>(ls.rejTris[1]),
                                 static_cast<ull>(ls.rejTris[2]), static_cast<ull>(ls.rejTris[3]),
                                 static_cast<ull>(ls.rejTris[4]));
+                    const oot::gpu::MaterialStats& mst = oot::gpu::GetMaterialStats();
+                    std::printf("PBR materials: manifest=%u matched_textures=%u hd_albedo=%u albedo_rejected=%u "
+                                "load_failures=%u pbr_draws=%llu/%llu (%.1f%%)\n",
+                                mst.manifestEntries, mst.texturesMatched, mst.albedoReplaced, mst.albedoRejected,
+                                mst.loadFailures, static_cast<ull>(mst.pbrDraws), static_cast<ull>(mst.draws3d),
+                                mst.draws3d ? 100.0 * (double)mst.pbrDraws / (double)mst.draws3d : 0.0);
+                    for (const std::string& smp : mst.samples) {
+                        std::printf("  PBR sample: %s\n", smp.c_str());
+                    }
                 }
             }
         }

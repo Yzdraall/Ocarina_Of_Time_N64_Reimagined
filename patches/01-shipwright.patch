@@ -404,7 +404,7 @@ index bc2a3d141..ff2665389 100644
              fprintf(stderr, "failed to extract %s\n", rom.c_str());
              return 1;
 diff --git a/soh/soh/OTRGlobals.cpp b/soh/soh/OTRGlobals.cpp
-index 67bd1777d..a3c641b9f 100644
+index 67bd1777d..ad379eeda 100644
 --- a/soh/soh/OTRGlobals.cpp
 +++ b/soh/soh/OTRGlobals.cpp
 @@ -43,6 +43,8 @@
@@ -427,7 +427,32 @@ index 67bd1777d..a3c641b9f 100644
          }
      }
      Extractor extract;
-@@ -1623,6 +1627,8 @@ extern "C" void InitOTR(int argc, char* argv[]) {
+@@ -846,6 +850,24 @@ void OTRGlobals::Initialize() {
+     if (std::filesystem::exists(ootPath)) {
+         context->GetResourceManager()->GetArchiveManager()->AddArchive(ootPath);
+     }
++    // OoT Reimagined: mod packs in mods/*.o2r are mounted after the game archive (they override its resources),
++    // in name order so a pack list is deterministic.
++    try {
++        const std::string modsDir = Ship::Context::LocateFileAcrossAppDirs("mods", appShortName);
++        if (std::filesystem::is_directory(modsDir)) {
++            std::vector<std::filesystem::path> packs;
++            for (const auto& e : std::filesystem::directory_iterator(modsDir)) {
++                if (e.is_regular_file() && (e.path().extension() == ".o2r" || e.path().extension() == ".otr")) {
++                    packs.push_back(e.path());
++                }
++            }
++            std::sort(packs.begin(), packs.end());
++            for (const auto& pack : packs) {
++                context->GetResourceManager()->GetArchiveManager()->AddArchive(pack.string());
++            }
++        }
++    } catch ([[maybe_unused]] std::filesystem::filesystem_error const& ex) {
++    }
+ 
+     std::unordered_set<uint32_t> ValidHashes = {
+         OOT_PAL_MQ,     OOT_NTSC_JP_MQ, OOT_NTSC_US_MQ, OOT_PAL_GC_MQ_DBG, OOT_NTSC_US_10,
+@@ -1623,6 +1645,8 @@ extern "C" void InitOTR(int argc, char* argv[]) {
      ShipInit::InitAll();
      Rando::StaticData::InitHashMaps();
      OTRGlobals::Instance->gRandoContext->AddExcludedOptions();

@@ -43,6 +43,11 @@ struct M4RenderSettings {
     float fogDensity = 1.6f;        // exponential shaping of the N64 fog range
     bool filmicTonemap = false;     // mild S-curve + AgX shoulder instead of identity-below-knee
 
+    // M4.3 PBR materials (runtime_assets/hd_overrides): normal / ORM / emissive maps on the 3D world.
+    bool pbrMaterials = false;      // normal mapping, GGX specular, AO, emissive maps (needs the lighting path)
+    bool hdAlbedo = false;          // HD albedo replaces the decoded N64 texture when sizes are compatible
+    float specularGain = 0.6f;      // GGX specular strength (display-referred)
+
     // Test hooks: never enabled by a profile.
     bool testHudBackdrop = false;   // at the pre-HUD marker the 3D image is replaced by a constant colour
 };

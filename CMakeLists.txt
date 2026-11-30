@@ -51,6 +51,8 @@ add_library(oot_reimagined_core STATIC
     src/gpu/M4Diagnostics.h
     src/gpu/M4Lighting.cpp
     src/gpu/M4Lighting.h
+    src/gpu/M4Materials.cpp
+    src/gpu/M4Materials.h
     src/gpu/M4Shadows.cpp
     src/gpu/M4Shadows.h
     src/testing/PerfMetrics.cpp

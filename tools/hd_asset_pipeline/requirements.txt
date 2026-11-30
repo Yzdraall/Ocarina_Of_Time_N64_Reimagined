@@ -1,0 +1,6 @@
+numpy>=1.26.0
+pillow>=10.0.0
+opencv-python>=4.8.0
+pytest>=8.0.0
+# Optional (only needed when an external ONNX ESRGAN upscaling model is passed via --onnx-model):
+# onnxruntime>=1.16.0
