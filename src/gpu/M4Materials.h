@@ -56,6 +56,7 @@ struct MaterialStats {
     uint32_t albedoReplaced = 0;   // HD albedo actually used
     uint32_t albedoRejected = 0;   // entry found but size / aspect mismatch with the decoded texture
     uint32_t loadFailures = 0;     // missing / unreadable DDS
+    uint32_t albedoKeptMod = 0;    // M4.5: loaded texture already >= the HD albedo (mod pack): kept
     uint32_t bgReplaced = 0;       // M4.4 HD pre-rendered backgrounds used
     uint64_t bgDraws = 0;          // M4.4 draws sampled bicubic (BgJpeg / skybox)
     uint64_t pbrDraws = 0;         // draw calls with a PBR material bound (normal / ORM)

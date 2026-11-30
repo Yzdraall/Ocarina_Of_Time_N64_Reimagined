@@ -1,5 +1,5 @@
 diff --git a/include/fast/backends/gfx_direct3d_common.h b/include/fast/backends/gfx_direct3d_common.h
-index d5215c2a..43429b78 100644
+index d5215c2a..417c6aaf 100644
 --- a/include/fast/backends/gfx_direct3d_common.h
 +++ b/include/fast/backends/gfx_direct3d_common.h
 @@ -6,16 +6,20 @@
@@ -59,7 +59,7 @@ index d5215c2a..43429b78 100644
  
      PFN_D3D11_CREATE_DEVICE mDX11CreateDevice;
      Microsoft::WRL::ComPtr<ID3D11DeviceContext> mContext;
-@@ -190,10 +208,135 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
+@@ -190,10 +208,137 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
      Microsoft::WRL::ComPtr<ID3D11Texture2D> mReadbackStaging;
      uint32_t mReadbackStagingW = 0;
      uint32_t mReadbackStagingH = 0;
@@ -138,6 +138,8 @@ index d5215c2a..43429b78 100644
 +        uint64_t shadowFrames = 0;
 +        uint64_t casterTriangles = 0; // sum over shadow frames
 +        uint32_t maxCasterTriangles = 0;
++        uint64_t waterDraws = 0;           // M4.4 draws shaded as water
++        uint64_t allTris = 0, accTris = 0; // 3D triangles seen while recording / recorded as casters
 +        uint64_t rejTris[5] = {}; // 3D triangles not cast: alpha program, no depth test, no depth write, decal, unlit
 +    } mM4LightStats;
 +
@@ -358,7 +360,7 @@ index 237a502a..05b68fd4 100644
      uintptr_t fb = Ship::Context::GetRawInstance()->GetWindow()->GetGfxFrameBuffer();
      if (fb) {
 diff --git a/src/fast/backends/gfx_direct3d11.cpp b/src/fast/backends/gfx_direct3d11.cpp
-index b986332d..8b54fdc0 100644
+index b986332d..80a1e210 100644
 --- a/src/fast/backends/gfx_direct3d11.cpp
 +++ b/src/fast/backends/gfx_direct3d11.cpp
 @@ -43,6 +43,16 @@
@@ -767,7 +769,7 @@ index b986332d..8b54fdc0 100644
 +                ++ms.pbrDraws;
 +            }
 +            if (((uint32_t)pbrFlags & 8u) != 0u) {
-+                ++mM4WaterDraws;
++                ++mM4LightStats.waterDraws;
 +            }
 +            if (((uint32_t)pbrFlags & 16u) != 0u) {
 +                ++ms.bgDraws;
@@ -808,7 +810,7 @@ index b986332d..8b54fdc0 100644
          }
      }
  
-@@ -812,7 +996,57 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
+@@ -812,7 +996,61 @@ void GfxRenderingAPIDX11::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, siz
          mContext->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
      }
  
@@ -847,6 +849,9 @@ index b986332d..8b54fdc0 100644
 +            }
 +        }
 +    }
++    if (mM4RecordCasters && (mPerFrameCbData.m4_flags & 1u) != 0u) {
++        mM4LightStats.allTris += buf_vbo_num_tris;
++    }
 +    if (mM4RecordCasters && (mPerFrameCbData.m4_flags & 1u) != 0u && !mShaderProgram->m4Lighting) {
 +        mM4LightStats.rejTris[4] += buf_vbo_num_tris;
 +    }
@@ -860,13 +865,14 @@ index b986332d..8b54fdc0 100644
 +    if (mM4RecordCasters && mShaderProgram->m4Caster && (mPerFrameCbData.m4_flags & 1u) != 0u && mCurrentDepthTest &&
 +        mCurrentDepthMask && !mCurrentZmodeDecal && mShaderProgram->m4Lighting) {
 +        const uint32_t fpv = mShaderProgram->numFloats;
++        mM4LightStats.accTris += buf_vbo_num_tris;
 +        oot::gpu::M4ShadowMap::Instance().RecordTriangles(buf_vbo, fpv, fpv - kM4ExtraFloats, fpv - 3,
 +                                                         (uint32_t)buf_vbo_num_tris * 3);
 +    }
  }
  
  void GfxRenderingAPIDX11::OnResize() {
-@@ -823,6 +1057,7 @@ void GfxRenderingAPIDX11::StartFrame() {
+@@ -823,6 +1061,7 @@ void GfxRenderingAPIDX11::StartFrame() {
      // Set per-frame constant buffer
      ID3D11Buffer* buffers[3] = { mPerFrameCb.Get(), mPerDrawCb.Get(), mPerPrimDepthCb.Get() };
      mContext->PSSetConstantBuffers(0, 3, buffers);
@@ -874,7 +880,7 @@ index b986332d..8b54fdc0 100644
  
      mPerFrameCbData.noise_frame++;
      if (mPerFrameCbData.noise_frame > 150) {
-@@ -832,6 +1067,12 @@ void GfxRenderingAPIDX11::StartFrame() {
+@@ -832,6 +1071,12 @@ void GfxRenderingAPIDX11::StartFrame() {
  }
  
  void GfxRenderingAPIDX11::EndFrame() {
@@ -887,7 +893,7 @@ index b986332d..8b54fdc0 100644
      mContext->Flush();
  }
  
-@@ -934,8 +1175,7 @@ void GfxRenderingAPIDX11::StartDrawToFramebuffer(int fb_id, float noise_scale) {
+@@ -934,8 +1179,7 @@ void GfxRenderingAPIDX11::StartDrawToFramebuffer(int fb_id, float noise_scale) {
      FramebufferDX11& fb = mFrameBuffers[fb_id];
      mRenderTargetHeight = mTextures[fb.texture_id].height;
  
@@ -897,7 +903,7 @@ index b986332d..8b54fdc0 100644
  
      mCurrentFramebuffer = fb_id;
  
-@@ -951,13 +1191,18 @@ void GfxRenderingAPIDX11::StartDrawToFramebuffer(int fb_id, float noise_scale) {
+@@ -951,13 +1195,18 @@ void GfxRenderingAPIDX11::StartDrawToFramebuffer(int fb_id, float noise_scale) {
  }
  
  void GfxRenderingAPIDX11::ClearFramebuffer(bool color, bool depth) {
@@ -917,7 +923,7 @@ index b986332d..8b54fdc0 100644
      }
  }
  
-@@ -990,6 +1235,24 @@ void GfxRenderingAPIDX11::CopyFramebuffer(int fb_dst_id, int fb_src_id, int srcX
+@@ -990,6 +1239,24 @@ void GfxRenderingAPIDX11::CopyFramebuffer(int fb_dst_id, int fb_src_id, int srcX
      TextureData& td_dst = mTextures[fb_dst.texture_id];
      TextureData& td_src = mTextures[fb_src.texture_id];
  
@@ -942,7 +948,7 @@ index b986332d..8b54fdc0 100644
      // Textures are the same size so we can do a direct copy or resolve
      if (td_src.height == td_dst.height && td_src.width == td_dst.width) {
          if (fb_src.msaa_level <= 1) {
-@@ -1181,14 +1444,20 @@ GfxRenderingAPIDX11::GetPixelDepth(int fb_id, const std::set<std::pair<float, fl
+@@ -1181,14 +1448,20 @@ GfxRenderingAPIDX11::GetPixelDepth(int fb_id, const std::set<std::pair<float, fl
  
      D3D11_MAPPED_SUBRESOURCE ms;
  
@@ -965,7 +971,7 @@ index b986332d..8b54fdc0 100644
      mContext->CSSetUnorderedAccessViews(0, 1, mDepthValueOutputUav.GetAddressOf(), nullptr);
  
      ThrowIfFailed(mContext->Map(mCoordBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms));
-@@ -1209,21 +1478,80 @@ GfxRenderingAPIDX11::GetPixelDepth(int fb_id, const std::set<std::pair<float, fl
+@@ -1209,21 +1482,80 @@ GfxRenderingAPIDX11::GetPixelDepth(int fb_id, const std::set<std::pair<float, fl
      ID3D11RenderTargetView* null_arr1[1] = { nullptr };
      mContext->OMSetRenderTargets(1, null_arr1, nullptr);
  
@@ -1049,7 +1055,7 @@ index b986332d..8b54fdc0 100644
  
      ID3D11ShaderResourceView* null_arr[2] = { nullptr, nullptr };
      mContext->CSSetShaderResources(0, 2, null_arr);
-@@ -1239,6 +1567,643 @@ void GfxRenderingAPIDX11::SetSrgbMode() {
+@@ -1239,6 +1571,669 @@ void GfxRenderingAPIDX11::SetSrgbMode() {
      mSrgbMode = true;
  }
  
@@ -1173,7 +1179,7 @@ index b986332d..8b54fdc0 100644
 +    sd.Buffer.NumElements = kM4MaxLightSets * 16;
 +    ThrowIfFailed(mDevice->CreateShaderResourceView(mM4SetBuffer.Get(), &sd, mM4SetSrv.GetAddressOf()));
 +    D3D11_BUFFER_DESC cbd{};
-+    cbd.ByteWidth = 81 * 16;
++    cbd.ByteWidth = 82 * 16;
 +    cbd.Usage = D3D11_USAGE_DYNAMIC;
 +    cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
 +    cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -1324,8 +1330,15 @@ index b986332d..8b54fdc0 100644
 +    uint32_t aw = 0, ah = 0;
 +    Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
 +    auto srv = M4CreateDdsSrv(e->albedo, true, &aw, &ah, &tex);
++    // M4.5 HD mod priority: the hd_overrides albedo only replaces a texture it strictly upscales. A texture that a
++    // mods/*.o2r pack (e.g. a 4K pack) already supplies at the same or a higher resolution is kept; its normal /
++    // ORM / emissive maps above still apply (they are sampled in UV space).
++    if (srv && (aw <= width || ah <= height)) {
++        ++stats.albedoKeptMod;
++        return false;
++    }
 +    // Only an exact integer upscale is safe: tile coordinates, clamps and mirrors stay where the N64 put them.
-+    if (!srv || aw < width || ah < height || aw % width != 0 || ah % height != 0 || aw / width != ah / height) {
++    if (!srv || aw % width != 0 || ah % height != 0 || aw / width != ah / height) {
 +        ++stats.albedoRejected;
 +        return false;
 +    }
@@ -1344,7 +1357,7 @@ index b986332d..8b54fdc0 100644
 +    OotM4FrameLighting fl{};
 +    const bool have = mM4ShaderLighting && oot::gpu::GetFrameLighting(fl);
 +    oot::gpu::SetBackendPointLightsActive(have && mM4.dynamicLights && mM4.maxPointLights > 0);
-+    float cb[81][4] = {};
++    float cb[82][4] = {};
 +    auto set4 = [&](int r, float x, float y, float z, float w) {
 +        cb[r][0] = x;
 +        cb[r][1] = y;
@@ -1355,7 +1368,24 @@ index b986332d..8b54fdc0 100644
 +    if (have) {
 +        const bool outdoor = fl.outdoor != 0;
 +        const float day = fl.dayFactor;
-+        set4(0, fl.sunDir[0], fl.sunDir[1], fl.sunDir[2], outdoor ? 1.0f : 0.0f);
++        // M4.5 key light: the environment direction with its elevation kept between ~20 and ~50 degrees, so cast
++        // shadows stay readable at noon (a zenith sun hides every shadow under its caster). Shading uses the same
++        // direction, so light and shadow agree.
++        float key[3] = { fl.sunDir[0], fl.sunDir[1], fl.sunDir[2] };
++        {
++            float h = sqrtf(key[0] * key[0] + key[2] * key[2]);
++            float hx = 0.6f, hz = 0.8f;
++            if (h > 0.05f) {
++                hx = key[0] / h;
++                hz = key[2] / h;
++            }
++            const float sinE = std::clamp(key[1], 0.35f, std::clamp(mM4.keyLightMaxElevation, 0.35f, 1.0f));
++            const float cosE = sqrtf(std::max(0.0f, 1.0f - sinE * sinE));
++            key[0] = hx * cosE;
++            key[1] = sinE;
++            key[2] = hz * cosE;
++        }
++        set4(0, key[0], key[1], key[2], outdoor ? 1.0f : 0.0f);
 +        set4(1, fl.sunColor[0], fl.sunColor[1], fl.sunColor[2], day);
 +        const bool hemi = mM4.hemiLight && !fl.prerendered;
 +        set4(2, fl.ambient[0], fl.ambient[1], fl.ambient[2], hemi ? 1.0f : 0.0f);
@@ -1381,7 +1411,7 @@ index b986332d..8b54fdc0 100644
 +                shadow.DropCasters();
 +            }
 +            // Key light direction; a grazing sun is lifted so shadows stay readable (no 10x stretched streaks).
-+            float L[3] = { fl.sunDir[0], std::max(fl.sunDir[1], 0.3f), fl.sunDir[2] };
++            float L[3] = { key[0], key[1], key[2] };
 +            const float ll = sqrtf(L[0] * L[0] + L[1] * L[1] + L[2] * L[2]);
 +            for (float& c : L) {
 +                c /= ll;
@@ -1449,6 +1479,8 @@ index b986332d..8b54fdc0 100644
 +        set4(79, waterOn ? (float)(mM4WaterPrev.sumY / mM4WaterPrev.n) : 0.0f, waterOn ? 1.0f : 0.0f, fl.time,
 +             mM4.water ? 1.0f : 0.0f);
 +        set4(80, fl.fogColor[0], fl.fogColor[1], fl.fogColor[2], 0.0f);
++        set4(81, std::clamp(mM4.normalStrength, 0.0f, 1.0f), std::max(mM4.specularMax, 0.01f),
++             outdoor ? mM4.outdoorTint : 0.0f, mM4.waterRipple ? 1.0f : 0.0f);
 +        ++mM4LightStats.frames;
 +    }
 +    D3D11_MAPPED_SUBRESOURCE ms{};
@@ -1693,7 +1725,7 @@ index b986332d..8b54fdc0 100644
  #define RAND_NOISE "((random(float3(floor(screenSpace.xy * noise_scale), noise_frame)) + 1.0) / 2.0)"
  
  static const char* prism_shader_item_to_str(uint32_t item, bool with_alpha, bool only_alpha, bool inputs_have_alpha,
-@@ -1390,7 +2355,8 @@ std::optional<std::string> dx_include_fs(const std::string& path) {
+@@ -1390,7 +2385,8 @@ std::optional<std::string> dx_include_fs(const std::string& path) {
  }
  
  std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures& cc_features,
@@ -1703,7 +1735,7 @@ index b986332d..8b54fdc0 100644
      raw_numFloats = 4;
  
      prism::Processor processor;
-@@ -1432,6 +2398,10 @@ std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures
+@@ -1432,6 +2428,10 @@ std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures
          { "o_root_signature", include_root_signature },
          { "o_three_point_filtering", three_point_filtering },
          { "srgb_mode", use_srgb },
@@ -2161,7 +2193,7 @@ index 730b6f25..0f0fefd1 100644
      currentDir = std::stack<std::string>();
  
 diff --git a/src/fast/shaders/directx/default.shader.hlsl b/src/fast/shaders/directx/default.shader.hlsl
-index 3025a112..004ab069 100644
+index 3025a112..0b04d86d 100644
 --- a/src/fast/shaders/directx/default.shader.hlsl
 +++ b/src/fast/shaders/directx/default.shader.hlsl
 @@ -46,6 +46,13 @@ float4 grayscale : GRAYSCALE;
@@ -2178,7 +2210,7 @@ index 3025a112..004ab069 100644
  };
  
  @if(o_textures[0]) 
-@@ -57,6 +64,227 @@ float4 grayscale : GRAYSCALE;
+@@ -57,6 +64,262 @@ float4 grayscale : GRAYSCALE;
      SamplerState g_sampler1 : register(s1);
  @end
  
@@ -2212,7 +2244,15 @@ index 3025a112..004ab069 100644
 +    float4 m4WaterB;       // M4.4 water plane bounds of the previous frame: min x, min z, max x, max z
 +    float4 m4WaterP;       // x water height, y plane valid, z time (s), w water shading on
 +    float4 m4FogCol;       // rgb fog / horizon colour (what the water reflects)
++    float4 m4Look;         // M4.5: x normal-map strength, y specular soft max, z outdoor warm/cool tint, w ripples
 +};
++
++// M4.5 animated ripple field (two crossing wave trains) in world xz: returns a small 2D slope.
++float2 M4Ripple(float2 xz, float t) {
++    float2 q = xz * 0.045;
++    return float2(cos(q.x * 1.7 + t * 1.3) + 0.6 * cos(q.x * 0.8 + q.y * 1.9 + t * 1.9),
++                  cos(q.y * 1.5 - t * 1.1) + 0.6 * cos(q.y * 2.3 - q.x * 0.7 + t * 1.6));
++}
 +
 +// Animated caustics pattern (0..1) on the floor below the water plane.
 +float M4Caustics(float2 p, float t) {
@@ -2280,6 +2320,8 @@ index 3025a112..004ab069 100644
 +};
 +
 +static float g_m4DbgShadow = -1.0;
++// M4.5: cast shadow + warm/cool split of scenery, applied after the combiner (the clamped SHADE would hide it).
++static float3 g_m4ScnFactor = float3(1.0, 1.0, 1.0);
 +
 +// 1 = lit by the key light, 0 = fully in its shadow; fades out towards the border of the map.
 +float M4Shadow(float3 wp, float3 ng) {
@@ -2332,7 +2374,7 @@ index 3025a112..004ab069 100644
 +float3 M4Lighting(float3 shade, float3 wp, float3 N, float3 ng, float setf, float3 orm, bool pbr, out float3 spec) {
 +    float3 V = normalize(m4Eye.xyz - wp);
 +    spec = float3(0.0, 0.0, 0.0);
-+    float rough = clamp(orm.r, 0.06, 1.0);
++    float rough = clamp(orm.r, setf > -0.5 ? 0.3 : 0.12, 1.0);
 +    float3 F0 = lerp(float3(0.04, 0.04, 0.04), float3(0.7, 0.7, 0.7), saturate(orm.g));
 +    float specK = pbr ? m4Pbr.x : 0.0;
 +    float sh = M4Shadow(wp, ng);
@@ -2345,6 +2387,7 @@ index 3025a112..004ab069 100644
 +            int base = (int)(setf + 0.5) * 16;
 +            float4 a = g_m4LightSets.Load(base);
 +            float3 sum = a.rgb * (m4Amb.w > 0.5 ? hemi : float3(1.0, 1.0, 1.0));
++            float3 sumNs = sum; // same light without the cast shadow
 +            int n = (int)(a.w + 0.5);
 +            for (int i = 0; i < n; i++) {
 +                float4 col = g_m4LightSets.Load(base + 1 + 2 * i);
@@ -2353,11 +2396,21 @@ index 3025a112..004ab069 100644
 +                // The first RSP light is the environment key light, the one the shadow map is cast from.
 +                float s = (i == 0) ? lerp(1.0, sh, shadowK) : 1.0;
 +                sum += col.rgb * ndl * s;
++                sumNs += col.rgb * ndl;
 +                if (i == 0 && specK > 0.0) {
 +                    spec += M4Ggx(N, V, dir.xyz, rough, F0) * col.rgb * (s * specK);
 +                }
 +            }
-+            c = min(sum, 1.0); // the RSP saturates the lit colour
++            // The RSP saturates the lit colour. M4.5: the cast shadow then removes up to shadowK of all the light
++            // where the surface faces the key light (outdoor terrain is RSP-lit with a dominant ambient: cutting
++            // light 0 alone left the shadow at a few percent).
++            float facing0 = saturate(dot(N, m4SunDir.xyz) * 3.0);
++            c = min(sumNs, 1.0) * lerp(1.0, sh, shadowK * facing0);
++            if (m4Look.z > 0.0) {
++                // M4.5 warm sun / cool shade split outdoors (sky-blue fill where the key light is blocked).
++                float lit = sh * saturate(dot(N, m4SunDir.xyz) * 2.0);
++                c *= lerp(1.0 + m4Look.z * float3(-0.45, -0.1, 0.55), 1.0 + m4Look.z * float3(0.35, 0.12, -0.3), lit);
++            }
 +        }
 +    } else if (m4Amb.w > 0.5) {
 +        float k = m4Sky.w;
@@ -2367,7 +2420,12 @@ index 3025a112..004ab069 100644
 +        float sunMod = (1.0 - k) + k * 2.0 * ndl;
 +        float facing = saturate(ndl * 3.0);
 +        float sunSh = lerp(1.0, sh, shadowK * facing);
-+        c = shade * hemi * sunMod * sunSh;
++        c = shade * hemi * sunMod;
++        g_m4ScnFactor = float3(sunSh, sunSh, sunSh);
++        if (m4Look.z > 0.0) {
++            float lit = lerp(1.0, sh, facing) * saturate(ndl * 2.0);
++            g_m4ScnFactor *= lerp(1.0 + m4Look.z * float3(-0.45, -0.1, 0.55), 1.0 + m4Look.z * float3(0.35, 0.12, -0.3), lit);
++        }
 +        if (specK > 0.0) {
 +            // Sun highlights outdoors; indoors the key light is a soft fill.
 +            float3 sunCol = m4SunCol.rgb * (m4Pbr.z > 0.5 ? 1.0 : 0.35);
@@ -2382,15 +2440,24 @@ index 3025a112..004ab069 100644
 +        float d2 = dot(L, L);
 +        float r2 = p.w * p.w;
 +        if (d2 < r2) {
-+            float att = 1.0 - d2 / r2;
-+            att *= att;
++            // M4.5 local, physical-looking falloff: inverse square (scaled to the game radius) inside a smooth
++            // window, so a torch lights an island around it and the rest of the room keeps its shade.
++            float win = 1.0 - d2 / r2;
++            win *= win;
++            float att = win / (1.0 + d2 / (0.06 * r2));
 +            float3 Ln = L * rsqrt(max(d2, 1e-4));
-+            float ndl = saturate(dot(N, Ln) * 0.75 + 0.25);
++            float ndl = saturate(dot(N, Ln) * 0.9 + 0.1);
 +            add += m4Pts[2 * i + 1].rgb * (att * ndl);
 +            if (specK > 0.0) {
 +                spec += M4Ggx(N, V, Ln, rough, F0) * m4Pts[2 * i + 1].rgb * (att * specK);
 +            }
 +        }
++    }
++    // M4.5 bluish ambient bounce on surfaces just above the water plane.
++    if (m4WaterP.y > 0.5 && m4Look.w > 0.5 && all(wp.xz > m4WaterB.xy - 120.0) && all(wp.xz < m4WaterB.zw + 120.0)) {
++        float hW = wp.y - m4WaterP.x;
++        float near = saturate(1.0 - abs(hW - 20.0) / 80.0);
++        c += float3(0.010, 0.030, 0.050) * near;
 +    }
 +    // M4.4 caustics on surfaces below the water plane measured on the previous frame.
 +    if (m4WaterP.y > 0.5 && wp.y < m4WaterP.x - 2.0 && all(wp.xz > m4WaterB.xy - 60.0) &&
@@ -2406,24 +2473,24 @@ index 3025a112..004ab069 100644
  @if(o_masks[0]) Texture2D g_textureMask0 : register(t2);
  @if(o_masks[1]) Texture2D g_textureMask1 : register(t3);
  
-@@ -66,7 +294,16 @@ float4 grayscale : GRAYSCALE;
+@@ -66,7 +329,16 @@ float4 grayscale : GRAYSCALE;
  cbuffer PerFrameCB : register(b0) {
      uint noise_frame;
      float noise_scale;
 +    uint m4_flags; // bit 0: 3D world (M4 anisotropic filtering and alpha-to-coverage)
- }
++}
 +@if(o_m4_aniso)
 +// Minified texel footprint (> 1 texel per pixel along the longest axis): only there do mips/aniso matter.
 +bool M4Minified(float2 dx, float2 dy, float2 size) {
 +    float2 a = dx * size;
 +    float2 b = dy * size;
 +    return (m4_flags & 1u) != 0u && max(dot(a, a), dot(b, b)) > 1.0;
-+}
+ }
 +@end
  
  float random(in float3 value) {
      float random = dot(value, float3(12.9898, 78.233, 37.719));
-@@ -86,7 +323,11 @@ cbuffer PerDrawCB : register(b1) {
+@@ -86,7 +358,11 @@ cbuffer PerDrawCB : register(b1) {
      } textures[2];
  }
  
@@ -2435,7 +2502,7 @@ index 3025a112..004ab069 100644
  
  float4 tex2D3PointFilter(in Texture2D tex, in SamplerState tSampler, in float2 texCoord, in float2 texSize) {
      float2 offset = frac(texCoord * texSize - float2(0.5, 0.5));
-@@ -134,6 +375,9 @@ PSInput VSMain(
+@@ -134,6 +410,9 @@ PSInput VSMain(
          , float3 input@{i + 1} : INPUT@{i}
      @end
  @end
@@ -2445,7 +2512,7 @@ index 3025a112..004ab069 100644
  ) {
      PSInput result;
      result.position = position;
-@@ -167,6 +411,12 @@ PSInput VSMain(
+@@ -167,6 +446,12 @@ PSInput VSMain(
              result.input@{i + 1} = float4(input@{i + 1}, 1.0);
          @end
      @end
@@ -2458,7 +2525,7 @@ index 3025a112..004ab069 100644
  
      return result;
  }
-@@ -195,6 +445,104 @@ struct PSOutput {
+@@ -195,6 +480,122 @@ struct PSOutput {
  };
  
  PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
@@ -2532,6 +2599,7 @@ index 3025a112..004ab069 100644
 +                        float m4tb = max(dot(T, T), dot(B, B));
 +                        if (m4tb > 1e-20) {
 +                            float invmax = rsqrt(m4tb);
++                            m4NmapTs.xy *= m4Look.x; // M4.5 strength (z kept: flattened perturbation)
 +                            float3 m4Np = T * (invmax * m4NmapTs.x) + B * (invmax * m4NmapTs.y) + m4N * m4NmapTs.z;
 +                            float m4npl = dot(m4Np, m4Np);
 +                            if (m4npl > 1e-8) {
@@ -2549,6 +2617,23 @@ index 3025a112..004ab069 100644
 +                @end
 +                // The combiner output is clamped to 1: what the light adds above 1 is re-applied after it.
 +                m4Over = max(m4Lit, 1e-4) / max(saturate(m4Lit), 1e-4);
++                m4Over *= g_m4ScnFactor;
++            } else if (input.m4set.x < -0.5 && m4Amb.w > 0.5 && m4_emissive < 1.001) {
++                // M4.5: scenery whose combiner has no SHADE input (terrain, much of the outdoor ground) never sees
++                // the lit shade, so its cast shadow and warm / cool split are applied after the combiner instead.
++                float3 m4Fn2 = M4FaceNormal(m4Ng, input.m4wp);
++                float m4sh2 = M4Shadow(input.m4wp, m4Fn2);
++                g_m4DbgShadow = m4sh2;
++                float m4ndl2 = saturate(dot(m4Fn2, m4SunDir.xyz));
++                float m4face2 = saturate(m4ndl2 * 3.0);
++                float m4k2 = lerp(1.0, m4sh2, m4Params.y * m4face2);
++                float3 m4f2 = float3(m4k2, m4k2, m4k2);
++                if (m4Look.z > 0.0) {
++                    float lit2 = lerp(1.0, m4sh2, m4face2) * saturate(m4ndl2 * 2.0);
++                    m4f2 *= lerp(1.0 + m4Look.z * float3(-0.45, -0.1, 0.55),
++                                 1.0 + m4Look.z * float3(0.35, 0.12, -0.3), lit2);
++                }
++                m4Over = m4f2;
 +            }
 +            @if(o_fog)
 +                if (input.m4fog > -999.0 && m4Params.w > 0.0) {
@@ -2563,7 +2648,7 @@ index 3025a112..004ab069 100644
      @for(i in 0..2)
          @if(o_textures[i])
              float2 tc@{i} = input.uv@{i};
-@@ -228,7 +576,17 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
+@@ -228,7 +629,17 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
  
                          texVal@{i} = lerp(texVal@{i}, blendVal@{i}, maskVal@{i}.a);
                      @else
@@ -2582,7 +2667,7 @@ index 3025a112..004ab069 100644
                      @end
                  } else {
                      texVal@{i} = g_texture@{i}.Sample(g_sampler@{i}, tc@{i});
-@@ -255,6 +613,12 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
+@@ -255,6 +666,23 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
          @end
      @end
  
@@ -2590,12 +2675,23 @@ index 3025a112..004ab069 100644
 +        if ((((uint)(m4_pbr + 0.5)) & 16u) != 0u && (m4_flags & 1u) != 0u) {
 +            texVal0 = M4Bicubic(g_texture0, tc0);
 +        }
++        if ((((uint)(m4_pbr + 0.5)) & 8u) != 0u && (m4_flags & 1u) != 0u && m4Look.w > 0.5 && m4WaterP.w > 0.5 &&
++            input.m4set.x > -1.5) {
++            // M4.5: ripples displace the water texture (its painted reflection) and modulate it with a faint
++            // caustic shimmer. The displacement fades with distance so far water does not swim.
++            float2 rip = M4Ripple(input.m4wp.xz, m4WaterP.z);
++            float fadeD = saturate(1.0 - length(m4Eye.xyz - input.m4wp) / 2500.0);
++            float2 wtc = tc0 + rip * (0.03 * fadeD);
++            float4 wv = g_texture0.Sample(g_sampler0, wtc);
++            wv.rgb *= 0.9 + 0.2 * M4Caustics(input.m4wp.xz * 1.7, m4WaterP.z * 1.3);
++            texVal0 = float4(wv.rgb, texVal0.a);
++        }
 +    @end
 +
      @if(o_alpha) 
          float4 texel;
      @else
-@@ -299,11 +663,53 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
+@@ -299,11 +727,53 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
      @end
  
      @if(o_texture_edge && o_alpha)
@@ -2619,7 +2715,9 @@ index 3025a112..004ab069 100644
 +    @if(o_m4_light)
 +        texel.rgb *= m4Over;
 +        // M4.3: GGX highlights (metals tint them with the surface colour) and emissive maps, after the combiner.
-+        texel.rgb += m4Spec * lerp(float3(1.0, 1.0, 1.0), texel.rgb, m4Metal);
++        // M4.5: soft ceiling of the highlight (x / (1 + x / max)) so metals catch light without blowing out.
++        float3 m4SpecC = m4Spec / (1.0 + m4Spec / m4Look.y);
++        texel.rgb += m4SpecC * lerp(float3(1.0, 1.0, 1.0), texel.rgb, m4Metal);
 +        texel.rgb += m4Emi * m4Pbr.y;
 +        @if(o_textures[0])
 +            if ((m4PbrBits & 8u) != 0u && m4WaterP.w > 0.5 && (m4_flags & 1u) != 0u && input.m4set.x > -1.5) {
@@ -2627,9 +2725,7 @@ index 3025a112..004ab069 100644
 +                // fog colour, sun glints; grazing angles become more opaque.
 +                float3 wFn = M4FaceNormal(m4Ng, input.m4wp);
 +                float wt = m4WaterP.z;
-+                float2 wq = input.m4wp.xz * 0.045;
-+                float2 wg = float2(cos(wq.x * 1.7 + wt * 1.3) + 0.6 * cos(wq.x * 0.8 + wq.y * 1.9 + wt * 1.9),
-+                                   cos(wq.y * 1.5 - wt * 1.1) + 0.6 * cos(wq.y * 2.3 - wq.x * 0.7 + wt * 1.6)) * 0.08;
++                float2 wg = M4Ripple(input.m4wp.xz, wt) * 0.16;
 +                float3 wN = normalize(wFn + float3(wg.x, 0.0, wg.y) * (abs(wFn.y) > 0.5 ? 1.0 : 0.3));
 +                float3 wV = normalize(m4Eye.xyz - input.m4wp);
 +                float wf = 0.02 + 0.98 * pow(1.0 - saturate(dot(wN, wV)), 5.0);
@@ -2650,7 +2746,7 @@ index 3025a112..004ab069 100644
      // TODO discard if alpha is 0?
      @if(o_fog)
          @if(o_alpha)
-@@ -319,6 +725,10 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
+@@ -319,6 +789,10 @@ PSOutput PSMain(PSInput input, float4 screenSpace : SV_Position) {
          texel.rgb = lerp(texel.rgb, new_texel, input.grayscale.a);
      @end
  

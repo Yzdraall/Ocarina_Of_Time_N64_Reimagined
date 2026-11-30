@@ -6,6 +6,7 @@
 #include "gpu/ShaderDiskCache.h"
 #include "gpu/M4PostFx.h"
 #include "gpu/M4Settings.h"
+#include "gpu/M4Shadows.h"
 #include "gpu/M4Emissive.h"
 #include "gpu/M4Diagnostics.h"
 #include "testing/PerfMetrics.h"
@@ -575,14 +576,20 @@ void PrintM4PostStats() {
                                 (double)ls.lightSets / lf, (double)ls.pointLightsSum / lf, ls.maxPointLights,
                                 static_cast<ull>(ls.shadowFrames), (double)ls.casterTriangles / sf,
                                 ls.maxCasterTriangles);
-                    std::printf("M4 Shadow casters rejected (tris): alpha=%llu no_ztest=%llu no_zwrite=%llu decal=%llu no_light_layout=%llu\n",
+                    std::printf("M4 Shadow casters rejected (tris): all3d=%llu accepted=%llu alpha=%llu no_ztest=%llu no_zwrite=%llu decal=%llu no_light_layout=%llu\n",
+                                static_cast<ull>(ls.allTris), static_cast<ull>(ls.accTris),
                                 static_cast<ull>(ls.rejTris[0]), static_cast<ull>(ls.rejTris[1]),
                                 static_cast<ull>(ls.rejTris[2]), static_cast<ull>(ls.rejTris[3]),
                                 static_cast<ull>(ls.rejTris[4]));
+                    std::printf("M4 Water / background draws: water=%llu bicubic_bg=%llu bg_hd=%u\n",
+                                static_cast<ull>(ls.waterDraws),
+                                static_cast<ull>(oot::gpu::GetMaterialStats().bgDraws),
+                                oot::gpu::GetMaterialStats().bgReplaced);
                     const oot::gpu::MaterialStats& mst = oot::gpu::GetMaterialStats();
                     std::printf("PBR materials: manifest=%u matched_textures=%u hd_albedo=%u albedo_rejected=%u "
-                                "load_failures=%u pbr_draws=%llu/%llu (%.1f%%)\n",
+                                "albedo_kept_mod=%u load_failures=%u pbr_draws=%llu/%llu (%.1f%%)\n",
                                 mst.manifestEntries, mst.texturesMatched, mst.albedoReplaced, mst.albedoRejected,
+                                mst.albedoKeptMod,
                                 mst.loadFailures, static_cast<ull>(mst.pbrDraws), static_cast<ull>(mst.draws3d),
                                 mst.draws3d ? 100.0 * (double)mst.pbrDraws / (double)mst.draws3d : 0.0);
                     for (const std::string& smp : mst.samples) {
@@ -1318,9 +1325,9 @@ void M4CaptureStep(PlayState* play) {
     r.sceneTargetWidth = st.sceneWidth;
     r.sceneTargetHeight = st.sceneHeight;
     std::printf("[MOD-TEST][M4] Captured %s at scene frame %u (aspect %.3f, room shape %d, scene target %ux%u, "
-                "valid=%s)\n",
+                "valid=%s, shadow casters %u tris)\n",
                 t.name, sceneFrame, r.aspect, r.roomShape, r.sceneTargetWidth, r.sceneTargetHeight,
-                r.valid ? "YES" : "NO");
+                r.valid ? "YES" : "NO", oot::gpu::M4ShadowMap::Instance().LastCasterTriangles());
     g_harness.m4Results.push_back(std::move(r));
 
     if (g_harness.m4TaskIndex + 1 < std::size(kM4Tasks)) {

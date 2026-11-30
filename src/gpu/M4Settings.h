@@ -16,13 +16,13 @@ struct M4RenderSettings {
     uint32_t anisotropy = 1;        // hardware anisotropic filtering on 3D draws (1 = off), needs mips
     bool textureMips = false;       // full mip chain generated at texture upload
     bool bloom = false;             // selective bloom of HDR values (> bloomThreshold), pre-HUD
-    float bloomThreshold = 1.0f;
-    float bloomIntensity = 0.6f;
+    float bloomThreshold = 1.35f;   // M4.5: only real highlights / emissives bloom
+    float bloomIntensity = 0.35f;
     bool tonemap = false;           // identity up to tonemapKnee, AgX-like shoulder above
     float tonemapKnee = 0.8f;
     bool cas = false;               // contrast adaptive sharpening (pre-HUD)
     float casSharpness = 0.25f;
-    float emissiveGain = 2.5f;      // HDR boost of emissive draws (flames, Navi, magic): what feeds the bloom
+    float emissiveGain = 1.7f;      // HDR boost of emissive draws (flames, Navi, magic): what feeds the bloom
     // Decal (ZMODE_DEC) depth bias under Reversed-Z, in D3D11 units.
     int32_t decalDepthBias = 16;
     float decalSlopeBiasPer240p = 1.0f; // slope-scaled bias = this * renderTargetHeight / 240
@@ -33,11 +33,11 @@ struct M4RenderSettings {
     bool hemiLight = false;         // sky/ground hemisphere + sun term on scenery (outdoors), from EnvLightSettings
     bool dynamicLights = false;     // per-pixel point lights (lightCtx + dedicated sources) on scenery and actors
     uint32_t maxPointLights = 8;    // 8 (Perf) / 32 (Ultra)
-    float pointLightGain = 1.25f;    // HDR strength of point lights (> 1 feeds the bloom on bright surfaces)
+    float pointLightGain = 0.95f;    // HDR strength of point lights (> 1 feeds the bloom on bright surfaces)
     bool shadows = false;           // real-time sun / key-light shadow map
     uint32_t shadowResolution = 1024;
     bool shadowPoisson = false;     // false: PCF 3x3 (9 taps), true: Poisson disc 16 taps
-    float shadowStrength = 0.55f;   // fraction of the key light removed in full shadow
+    float shadowStrength = 0.65f;   // fraction of the key light removed in full shadow
     bool shadowDebug = false;       // dev view: lit 3D pixels show the shadow factor (white lit, black shadowed)
     bool exponentialFog = false;    // per-pixel exponential fog replacing the per-vertex linear N64 fog
     float fogDensity = 1.6f;        // exponential shaping of the N64 fog range
@@ -47,6 +47,13 @@ struct M4RenderSettings {
     bool pbrMaterials = false;      // normal mapping, GGX specular, AO, emissive maps (needs the lighting path)
     bool hdAlbedo = false;          // HD albedo replaces the decoded N64 texture when sizes are compatible
     float specularGain = 0.6f;      // GGX specular strength (display-referred)
+
+    // M4.5 lookdev
+    float normalStrength = 0.45f;   // normal-map perturbation strength (low-res N64 stone reads as noise above)
+    float specularMax = 0.45f;      // soft ceiling of the GGX highlight before bloom (no white-hot shields)
+    float keyLightMaxElevation = 0.77f; // sin(max key-light elevation ~50 deg): readable cast shadows at noon
+    float outdoorTint = 0.12f;      // warm sun / cool shadow split of the outdoor key light
+    bool waterRipple = true;        // animated ripples on the water texture UVs, bluish bounce near water
 
     // M4.4
     bool water = false;             // remake water: ripples, Fresnel sky reflection, sun glints, caustics below

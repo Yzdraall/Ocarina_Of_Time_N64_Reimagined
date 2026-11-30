@@ -103,6 +103,11 @@ void ApplyM4EnvOverrides(M4RenderSettings& s) noexcept {
         else if (k == "hdalbedo") s.hdAlbedo = b;
         else if (k == "spec") s.specularGain = static_cast<float>(v);
         else if (k == "water") s.water = b;
+        else if (k == "nstr") s.normalStrength = static_cast<float>(v);
+        else if (k == "specmax") s.specularMax = static_cast<float>(v);
+        else if (k == "keyelev") s.keyLightMaxElevation = static_cast<float>(v);
+        else if (k == "tint") s.outdoorTint = static_cast<float>(v);
+        else if (k == "ripple") s.waterRipple = b;
         else if (k == "gtao") s.gtao = b;
         else if (k == "gtaor") s.gtaoRadius = static_cast<float>(v);
         else if (k == "gtaok") s.gtaoStrength = static_cast<float>(v);
