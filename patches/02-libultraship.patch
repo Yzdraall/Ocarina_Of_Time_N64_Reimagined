@@ -1,8 +1,12 @@
 diff --git a/include/fast/backends/gfx_direct3d_common.h b/include/fast/backends/gfx_direct3d_common.h
-index d5215c2a..58d93792 100644
+index d5215c2a..43429b78 100644
 --- a/include/fast/backends/gfx_direct3d_common.h
 +++ b/include/fast/backends/gfx_direct3d_common.h
-@@ -9,13 +9,16 @@
+@@ -6,16 +6,20 @@
+ #include "../interpreter.h"
+ #include <cstdint>
+ #include <string>
++#include <unordered_map>
  #include "gfx_rendering_api.h"
  #include "d3d11.h"
  #include "d3dcompiler.h"
@@ -20,7 +24,7 @@ index d5215c2a..58d93792 100644
  };
  
  struct PerDrawCB {
-@@ -40,6 +43,7 @@ struct TextureData {
+@@ -40,6 +44,7 @@ struct TextureData {
      Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
      Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> resource_view;
      Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler_state;
@@ -28,7 +32,7 @@ index d5215c2a..58d93792 100644
      uint32_t width;
      uint32_t height;
      bool linear_filtering;
-@@ -65,6 +69,8 @@ struct ShaderProgramD3D11 {
+@@ -65,6 +70,8 @@ struct ShaderProgramD3D11 {
      uint8_t numInputs;
      uint8_t numFloats;
      bool usedTextures[SHADER_MAX_TEXTURES];
@@ -37,7 +41,7 @@ index d5215c2a..58d93792 100644
  };
  
  class GfxWindowBackendDXGI;
-@@ -118,6 +124,17 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
+@@ -118,6 +125,17 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
      FilteringMode GetTextureFilter() override;
      void SetSrgbMode() override;
      ImTextureID GetTextureById(int id) override;
@@ -55,7 +59,7 @@ index d5215c2a..58d93792 100644
  
      PFN_D3D11_CREATE_DEVICE mDX11CreateDevice;
      Microsoft::WRL::ComPtr<ID3D11DeviceContext> mContext;
-@@ -190,10 +207,124 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
+@@ -190,10 +208,135 @@ class GfxRenderingAPIDX11 final : public GfxRenderingAPI {
      Microsoft::WRL::ComPtr<ID3D11Texture2D> mReadbackStaging;
      uint32_t mReadbackStagingW = 0;
      uint32_t mReadbackStagingH = 0;
@@ -93,6 +97,14 @@ index d5215c2a..58d93792 100644
 +    } mM4WaterRec, mM4WaterPrev;
 +    uint64_t mM4WaterDraws = 0;
 +    std::vector<M4TexPbr> mM4TexPbr;
++    // DDS maps by (path, view): textures are re-uploaded on every room change, the cache keeps each map loaded once
++    // (filled while rooms are first visited, then stable; bounded by the manifest).
++    struct M4DdsCacheEntry {
++        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
++        Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
++        uint32_t w = 0, h = 0;
++    };
++    std::unordered_map<std::string, M4DdsCacheEntry> mM4DdsCache;
 +    uint32_t mM4BoundPbrTex = 0xFFFFFFFFu;
 +    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> M4CreateDdsSrv(const std::string& path, bool linearView,
 +                                                                      uint32_t* outW = nullptr,
@@ -134,6 +146,9 @@ index d5215c2a..58d93792 100644
 +  public:
 +    // Leak test: live objects of this backend (M4.1).
 +    oot::gpu::M4LiveResources M4QueryLiveResources();
++    // Leak test: flush and ask the driver to release its internal temporary pools (IDXGIDevice3::Trim) so the
++    // private-bytes samples measure the process, not the driver's pool high-water mark.
++    void M4TrimDriverMemory();
 +
 +  private:
 +    // Shader-affecting M4 options are latched on the first frame (programs and their blend states are cached).
@@ -343,7 +358,7 @@ index 237a502a..05b68fd4 100644
      uintptr_t fb = Ship::Context::GetRawInstance()->GetWindow()->GetGfxFrameBuffer();
      if (fb) {
 diff --git a/src/fast/backends/gfx_direct3d11.cpp b/src/fast/backends/gfx_direct3d11.cpp
-index b986332d..abf741e9 100644
+index b986332d..8b54fdc0 100644
 --- a/src/fast/backends/gfx_direct3d11.cpp
 +++ b/src/fast/backends/gfx_direct3d11.cpp
 @@ -43,6 +43,16 @@
@@ -1034,7 +1049,7 @@ index b986332d..abf741e9 100644
  
      ID3D11ShaderResourceView* null_arr[2] = { nullptr, nullptr };
      mContext->CSSetShaderResources(0, 2, null_arr);
-@@ -1239,6 +1567,600 @@ void GfxRenderingAPIDX11::SetSrgbMode() {
+@@ -1239,6 +1567,643 @@ void GfxRenderingAPIDX11::SetSrgbMode() {
      mSrgbMode = true;
  }
  
@@ -1185,6 +1200,20 @@ index b986332d..abf741e9 100644
 +    if (path.empty()) {
 +        return srv;
 +    }
++    const std::string key = path + (linearView ? "|l" : "|s");
++    if (auto it = mM4DdsCache.find(key); it != mM4DdsCache.end()) {
++        if (outW) {
++            *outW = it->second.w;
++        }
++        if (outH) {
++            *outH = it->second.h;
++        }
++        if (outTex) {
++            *outTex = it->second.tex;
++        }
++        return it->second.srv; // null for a file that failed once (not retried, not recounted)
++    }
++    M4DdsCacheEntry& slot = mM4DdsCache[key];
 +    oot::gpu::DdsImage img;
 +    if (!oot::gpu::LoadDds(path, img)) {
 +        ++oot::gpu::GetMaterialStats().loadFailures;
@@ -1219,6 +1248,10 @@ index b986332d..abf741e9 100644
 +    if (outTex) {
 +        *outTex = tex;
 +    }
++    slot.srv = srv;
++    slot.tex = tex;
++    slot.w = img.width;
++    slot.h = img.height;
 +    return srv;
 +}
 +
@@ -1435,6 +1468,31 @@ index b986332d..abf741e9 100644
 +    }
 +}
 +
++void GfxRenderingAPIDX11::M4TrimDriverMemory() {
++    // Wait for the GPU to go idle first: memory still referenced by frames in flight cannot be released.
++    D3D11_QUERY_DESC qd{ D3D11_QUERY_EVENT, 0 };
++    Microsoft::WRL::ComPtr<ID3D11Query> idle;
++    if (SUCCEEDED(mDevice->CreateQuery(&qd, idle.GetAddressOf()))) {
++        mContext->End(idle.Get());
++        mContext->Flush();
++        BOOL done = FALSE;
++        for (int spin = 0; spin < 2000 && mContext->GetData(idle.Get(), &done, sizeof(done), 0) == S_FALSE; ++spin) {
++            Sleep(1);
++        }
++    }
++    // Trim only releases what the pipeline no longer references: unbind everything (documented requirement),
++    // then let the next draws rebind through the state cache (the frame re-applies targets / viewport / scissor).
++    mContext->ClearState();
++    mContext->Flush();
++    Microsoft::WRL::ComPtr<IDXGIDevice3> dxgi3;
++    if (SUCCEEDED(mDevice.As(&dxgi3))) {
++        dxgi3->Trim();
++    }
++    mRasterizerState.Reset();
++    mDepthStencilState.Reset();
++    M4InvalidateStateCache();
++}
++
 +oot::gpu::M4LiveResources GfxRenderingAPIDX11::M4QueryLiveResources() {
 +    oot::gpu::M4LiveResources r{};
 +    r.valid = true;
@@ -1635,7 +1693,7 @@ index b986332d..abf741e9 100644
  #define RAND_NOISE "((random(float3(floor(screenSpace.xy * noise_scale), noise_frame)) + 1.0) / 2.0)"
  
  static const char* prism_shader_item_to_str(uint32_t item, bool with_alpha, bool only_alpha, bool inputs_have_alpha,
-@@ -1390,7 +2312,8 @@ std::optional<std::string> dx_include_fs(const std::string& path) {
+@@ -1390,7 +2355,8 @@ std::optional<std::string> dx_include_fs(const std::string& path) {
  }
  
  std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures& cc_features,
@@ -1645,7 +1703,7 @@ index b986332d..abf741e9 100644
      raw_numFloats = 4;
  
      prism::Processor processor;
-@@ -1432,6 +2355,10 @@ std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures
+@@ -1432,6 +2398,10 @@ std::string gfx_direct3d_common_build_shader(size_t& numFloats, const CCFeatures
          { "o_root_signature", include_root_signature },
          { "o_three_point_filtering", three_point_filtering },
          { "srgb_mode", use_srgb },

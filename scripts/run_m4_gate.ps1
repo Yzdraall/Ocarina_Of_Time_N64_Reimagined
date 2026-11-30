@@ -37,12 +37,19 @@ if (-not $SkipNonRegression) {
     $runs += @(
         @{ Name = 'm1'; Suite = 'm1'; Profile = 'perf'; M4 = ''; Tag = '' },
         @{ Name = 'm2'; Suite = 'm2'; Profile = 'perf'; M4 = ''; Tag = '' },
-        @{ Name = 'm3'; Suite = 'm3'; Profile = 'perf'; M4 = ''; Tag = '' }
+        # M3 runs one process per interpolation rate (--interp-fps): with the M4 renderer the four rates no longer
+        # fit in one 180 s launch. Each process runs the full M3 verdict (teleport, cut, culling, leak, 20 Hz).
+        @{ Name = 'm3_20'; Suite = 'm3'; Profile = 'perf'; M4 = ''; Tag = ''; Extra = @('--interp-fps=20') },
+        @{ Name = 'm3_60'; Suite = 'm3'; Profile = 'perf'; M4 = ''; Tag = ''; Extra = @('--interp-fps=60') },
+        @{ Name = 'm3_120'; Suite = 'm3'; Profile = 'perf'; M4 = ''; Tag = ''; Extra = @('--interp-fps=120') },
+        @{ Name = 'm3_240'; Suite = 'm3'; Profile = 'perf'; M4 = ''; Tag = ''; Extra = @('--interp-fps=240') }
     )
 }
 
 $Only = @($Only | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
-if ($Only.Count -gt 0) { $runs = @($runs | Where-Object { $Only -contains $_.Name }) }
+if ($Only.Count -gt 0) {
+    $runs = @($runs | Where-Object { $Only -contains $_.Name -or ($Only -contains 'm3' -and $_.Name -like 'm3_*') })
+}
 if ($runs.Count -eq 0) { Write-Host 'M4 gate: no run selected'; exit 2 }
 # The engine saves its settings on exit: restore them after every run so no run leaks into the next.
 $config = Join-Path $repo 'runtime_assets\shipofharkinian.json'
@@ -57,7 +64,7 @@ foreach ($r in $runs) {
     $capDir = if ($r.Suite -eq 'm4') { "captures/m4/$($r.Name)" } else { "captures/$($r.Suite)" }
     $log = Join-Path $logDir "$($r.Name).log"
     $res = Invoke-SohTimed -Exe (Join-Path $repo $Exe) -Log $log -TimeoutSec $TimeoutSec -WorkingDirectory $repo `
-        -Arguments @("--mod-test=$($r.Suite)", '--headless-bench', "--profile=$($r.Profile)", "--capture-dir=$capDir")
+        -Arguments (@("--mod-test=$($r.Suite)", '--headless-bench', "--profile=$($r.Profile)", "--capture-dir=$capDir") + @($r.Extra | Where-Object { $_ }))
     $p = [pscustomobject]@{ ExitCode = $res.ExitCode }
     if (Test-Path $configBackup) { Copy-Item -LiteralPath $configBackup -Destination $config -Force }
     $dur = $res.Seconds

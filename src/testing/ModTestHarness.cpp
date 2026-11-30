@@ -163,6 +163,27 @@ struct ImageDiff {
 
 // Leak test: a warm-up cycle fills every cache (textures + mips, shaders, render targets), then the steady-state
 // cycle must not grow. Both cycles visit the same rooms in the same order.
+// Diagnostic split of the private bytes: busy bytes of every process heap (CRT / C++ allocations live there),
+// the remainder being VirtualAlloc'd memory (driver pools, D3D upload heaps).
+static uint64_t QueryHeapBusyBytes() noexcept {
+    HANDLE heaps[64];
+    const DWORD n = GetProcessHeaps(64, heaps);
+    uint64_t busy = 0;
+    for (DWORD i = 0; i < n && i < 64; ++i) {
+        if (!HeapLock(heaps[i])) {
+            continue;
+        }
+        PROCESS_HEAP_ENTRY e{};
+        while (HeapWalk(heaps[i], &e)) {
+            if ((e.wFlags & PROCESS_HEAP_ENTRY_BUSY) != 0) {
+                busy += e.cbData;
+            }
+        }
+        HeapUnlock(heaps[i]);
+    }
+    return busy;
+}
+
 constexpr uint32_t kStressRoomsPerCycle = 20;
 constexpr int64_t kSteadyStateMaxBytes = 4LL * 1024LL * 1024LL;
 constexpr int64_t kTotalMaxBytes = 24LL * 1024LL * 1024LL;
@@ -267,6 +288,7 @@ struct HarnessState {
     std::vector<uint64_t> stressBytes;    // private bytes at each room
     oot::gpu::M4LiveResources stressMidLive{}, stressEndLive{};
     bool stressLiveOk = true;
+    uint64_t stressMidHeap = 0, stressEndHeap = 0; // diagnostic: process heaps busy bytes
     bool stressPassed = false;
     bool determinism20HzOk = true;
 
@@ -588,6 +610,11 @@ void PrintLeakAndDeterminism() {
                 el.samplers, ml.shaderPrograms, el.shaderPrograms, ml.framebuffers, el.framebuffers,
                 ml.gpuLocalBytes / 1048576.0, el.gpuLocalBytes / 1048576.0, ml.gpuNonLocalBytes / 1048576.0,
                 el.gpuNonLocalBytes / 1048576.0, g_harness.stressLiveOk ? "STABLE" : "GROWING");
+    std::printf("  heap busy mid->end: %.1f->%.1f MB (%+.2f MB; rest of the private bytes: %+.2f MB)\n",
+                g_harness.stressMidHeap / 1048576.0, g_harness.stressEndHeap / 1048576.0,
+                ((double)g_harness.stressEndHeap - (double)g_harness.stressMidHeap) / 1048576.0,
+                ((double)g_harness.stressSteadyBytes - ((double)g_harness.stressEndHeap - (double)g_harness.stressMidHeap)) /
+                    1048576.0);
     std::printf("20 Hz Simulation Invariant (R_UPDATE_RATE == 3): %s\n", g_harness.determinism20HzOk ? "PASS" : "FAIL");
 }
 
@@ -1178,6 +1205,12 @@ void M3PrerenderedStep(PlayState* play) {
 Fast::GfxRenderingAPIDX11* ActiveDx11() {
     const auto interp = ActiveInterpreter();
     return interp ? dynamic_cast<Fast::GfxRenderingAPIDX11*>(interp->GetCurrentRenderingAPI()) : nullptr;
+}
+
+void TrimDriverMemory() {
+    if (auto* rapi = ActiveDx11()) {
+        rapi->M4TrimDriverMemory();
+    }
 }
 
 oot::gpu::M4LiveResources QueryLive() {
@@ -1829,6 +1862,7 @@ void OotModTest_OnFrameComplete(void* playStatePtr, double totalFrameMs, double 
             return;
         }
 
+        TrimDriverMemory(); // driver pools are not the process's allocations (see QueryHeapBusyBytes)
         const uint64_t roomBytes = oot::testing::PerfMetricsCollector::QueryProcessPrivateBytes();
         g_harness.stressBytes.push_back(roomBytes);
         if (g_harness.stressCycle == 5) {
@@ -1837,12 +1871,14 @@ void OotModTest_OnFrameComplete(void* playStatePtr, double totalFrameMs, double 
         if (g_harness.stressCycle + 1 == kStressRoomsPerCycle) {
             g_harness.stressMidBytes = roomBytes;
             g_harness.stressMidLive = QueryLive();
+            g_harness.stressMidHeap = QueryHeapBusyBytes();
         }
 
         ++g_harness.stressCycle;
         if (g_harness.stressCycle >= HarnessState::kTotalStressRooms) {
             g_harness.stressEndBytes = roomBytes;
             g_harness.stressEndLive = QueryLive();
+            g_harness.stressEndHeap = QueryHeapBusyBytes();
             g_harness.stressDeltaBytes =
                 static_cast<int64_t>(g_harness.stressEndBytes) - static_cast<int64_t>(g_harness.stressBaselineBytes);
             g_harness.stressSteadyBytes =

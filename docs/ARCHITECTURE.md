@@ -4,8 +4,8 @@
 1. **Zéro émulation / Zéro Reshade** : Exécution native C/C++ dans le vrai moteur `Shipwright 9.3.1` (`soh.exe`), avec extensions directes dans le backend graphique `libultraship` Fast3D Direct3D 11 (`GfxRenderingAPIDX11` / `GfxWindowBackendDXGI` + HLSL).
 2. **Déterminisme 20 Hz (`R_UPDATE_RATE`)** : `Play_Main`, physique, gravité et compteurs de frames d'animation demeurent strictement à 20 Hz (`R_UPDATE_RATE == 3`). Les fréquences 60 / 120 / 240+ Hz proviennent exclusivement de l'interpolation matricielle et spatiale sous-frame (`M3`).
 3. **Séparation stricte 3D / HUD** :
-   - **Passe 3D (cible M4)** : Rendu scène vers cible HDR linéaire `DXGI_FORMAT_R16G16B16A16_FLOAT` (`RGBA16F`, MSAA 4x en `Profile_Perf` / 8x en `Profile_Ultra`, + Alpha-to-Coverage) avec depth buffer `DXGI_FORMAT_D32_FLOAT` en **Reversed-Z** (`Near -> 1.0`, `Far -> 0.0`, `GREATER_EQUAL`).
-   - **Passe Post-3D Pré-HUD (cible M4)** : Brouillard exponentiel continu, GTAO (`Profile_Ultra`, masqué sur `BgJpeg`, eau additive et particules), résolution MSAA et tonemapping AgX vers le buffer LDR.
+   - **Passe 3D (M4)** : Rendu scène vers cible HDR linéaire `DXGI_FORMAT_R16G16B16A16_FLOAT` (`RGBA16F`, MSAA 4x en `Profile_Perf` / 8x en `Profile_Ultra`, + Alpha-to-Coverage) avec depth buffer `DXGI_FORMAT_D32_FLOAT` en **Reversed-Z** (`Near -> 1.0`, `Far -> 0.0`, `GREATER_EQUAL`).
+   - **Passe Post-3D Pré-HUD (M4)** : Brouillard exponentiel continu (dans la passe 3D), GTAO (Perf et Ultra, le plan lointain — ciel, `BgJpeg` — n'est jamais occulté), résolution MSAA et tonemapping AgX vers le buffer LDR.
    - **Passe 2D / HUD** : `Interface_Draw` et `KaleidoScope` sont rendus pixel-exact après la résolution/tonemapping 3D.
 4. **Submodules propres** : `external/Shipwright` et `external/Shipwright/libultraship` demeurent sans commits locaux; toute modification upstream est exportée via `scripts/export_patches.ps1` dans `patches/*.patch` et réappliquée à la demande par `scripts/apply_patches.ps1`.
 
@@ -16,15 +16,16 @@
 | Anti-Aliasing | MSAA 4x + Alpha-to-Coverage | MSAA 8x + Alpha-to-Coverage |
 | Filtrage textures | Anisotrope 16x + 3-points N64 | Anisotrope 16x + 3-points N64 |
 | Point lights dynamiques | Jusqu'à 8 | Jusqu'à 32 |
-| Ombres temps réel | Directionnelle 1024x1024 | Cascades 2048x2048 + PCF doux |
-| GTAO | Désactivé | Activé (masqué sur UI/eau/BgJpeg) |
-| Tonemapping | AgX pré-HUD | AgX pré-HUD |
+| Ombres temps réel | Directionnelle 1024x1024 | Directionnelle 2048x2048 + PCF Poisson |
+| GTAO (demi-résolution) | Activé (frame < 14 ms mesurée) | Activé (ciel / fonds au plan lointain exclus, HUD jamais touché) |
+| Tonemapping | AgX + S-curve pré-HUD | AgX + S-curve pré-HUD |
 
 ## 3. Arborescence du Dépôt
 - `external/Shipwright/` : Socle moteur `9.3.1` upstream pinné (sous-module Git propre).
 - `patches/` : Patchs versionnés appliqués sur `Shipwright` (`01-shipwright.patch`) et `libultraship` (`02-libultraship.patch`).
-- `src/` : Modules natifs (`core/HardwareProfiles.*`, `core/ModSettings.*`, `cli/ModTestArgs.*`, `anim/InterpolationMath.*`, `gpu/ShaderDiskCache.*`, `testing/PerfMetrics.*`, `testing/PngCapture.*`, `testing/ModTestHarness.*`).
+- `src/` : Modules natifs (`core/HardwareProfiles.*`, `core/ModSettings.*`, `cli/ModTestArgs.*`, `anim/InterpolationMath.*`, `gpu/ShaderDiskCache.*`, `gpu/M4*.*` (rendu M4), `gpu/GpuTimers.*`, `testing/PerfMetrics.*`, `testing/PngCapture.*`, `testing/ModTestHarness.*`).
 - `tests/` : Smoke tests et tests unitaires (`test_m0_foundation.cpp`, `test_m3_interpolation.cpp`).
+- `tools/hd_asset_pipeline/` : Pipeline Python hors-ligne des matériaux HD (normal/ORM/émissif DDS + manifest), testé par `pytest`.
 - `scripts/` : Scripts PowerShell portables (détection `vswhere`, audit sécurité `.zip`, extraction `runtime_assets/`, `vcpkg` partagé, build CMake+Ninja, gestion des patchs, garde-fou hygiène Git).
 - `roms/` *(ignoré)* : ROM personnelle validée cryptographiquement (`oot_base.z64`).
 - `runtime_assets/` *(ignoré)* : Archives `.o2r` (`oot.o2r`, `soh.o2r`) et `assets/` générées localement.
@@ -145,7 +146,40 @@ Gate **PASS** (0 crash / 6, `cpu` 1.194 vs 1.511, `gpu` 1.854 vs 2.006 ms). L'é
 
 Le coût d'un tick croît avec le nombre de sous-frames; une frame présentée coûte 2.1 à 2.7 ms en moyenne (1.3 à 3.3 ms selon la scène). Pour tenir en temps réel, un tick doit être rendu en moins de 50 ms (20 Hz de simulation) : c'est le cas en moyenne et au p99 jusqu'à 120 Hz; à 240 Hz la moyenne (25.7 ms) tient mais le p99 moyen (52.9 ms) dépasse le budget, donc des frames sont manquées en pointe sur cet iGPU (i5-1335U).
 
-## 7. Notes de Build
+## 7. M4 — Remake Moderne du Rendu (`feat(m4.1)` → `feat(m4)`)
+
+Tout le rendu M4 vit dans `src/gpu/` (C++) et dans le template HLSL `default.shader.hlsl` du backend Fast3D D3D11 (exporté dans `patches/02-libultraship.patch`). La DA est commutable avec Vanilla (`OOT_M4=rz=0,hdr=0,...` = rendu d'origine). Le template shader est lu depuis `runtime_assets/soh.o2r`, que `build_release.ps1` recopie après chaque build.
+
+### 7.1 Chaîne de rendu d'une frame
+1. **Ombres** (`M4Shadows`) : les casters OPA de la frame N sont rendus au début de la frame N+1 dans une shadow map D32 (1024 Perf / 2048 Ultra), ortho calée au texel autour du focus (E = 1100 extérieur / 650 intérieur). Le blob d'ombre vanilla est masqué (`EmissiveClass::BlobShadow`).
+2. **Scène 3D** vers `RGBA16F` MSAA (4x / 8x + A2C) + `D32_FLOAT` Reversed-Z. Éclairage par pixel : 9 floats ajoutés par sommet (`M4POS`, `M4NRM`, `M4SET`, `M4FOG`) aux seuls programmes éclairés, light sets RSP en `Buffer<float4>` (t8), hémisphère ciel/sol, point lights (8 / 32), brouillard exponentiel `(exp(k·f) − 1)/(exp(k) − 1)`.
+3. **Matériaux PBR** (`M4Materials`) : manifest `hd_overrides` (chemins relatifs, `dds/`), normal / ORM / émissif (t10–t12), albédo HD seulement en upscale entier exact, GGX, AO matériau sur l'indirect. Les DDS sont mis en cache par chemin (les textures sont réuploadées à chaque salle).
+4. **Eau** (M4.4) : textures « water » des scènes : rides animées sur la normale, Fresnel vers la couleur d'horizon / brouillard, reflets GGX du soleil, opacité rasante. Caustiques sur les surfaces sous le plan d'eau mesuré à la frame précédente (y moyen + bornes xz des triangles d'eau horizontaux).
+5. **Fonds pré-rendus & skybox** (M4.4) : draws `BgJpeg` SINGLE/MULTI (marqués par l'interpréteur autour de `Gfxs2dexBgCopy` / `Bg1cyc`) et panoramas `vr_*`/skybox échantillonnés en bicubique Catmull-Rom ; override HD optionnel `hd_overrides/bgjpeg/<chemin>.dds` (upscale entier, vrai ratio) ; rectangles placés au plan lointain (Z forward 1 / Reversed-Z 0) pour ne jamais masquer les acteurs.
+6. **GTAO** (M4.4, `M4PostFx`) : passe 1 = profondeur linéaire demi-résolution (R32F, lecture MSAA échantillon 0), passe 2 = AO horizon (3 directions × 3 pas × 2 côtés, rayon monde 40, force 0,8) en R8 ; flou 4×4 bilinéaire appliqué dans le composite. Projection transmise par l'interpréteur (`M4SetProjection`). Le ciel (plan lointain) n'est jamais occulté.
+7. **Post pré-HUD** : bloom, tonemap AgX + S-curve (épaule AgX), CAS, `Sanitize` (Inf/NaN → 0).
+8. **HUD** : `Interface_Draw` / `KaleidoScope` après le composite, jamais touchés par une passe 3D (marqueur `0x4B`).
+
+### 7.2 Résultats du méga-gate (`run_m4_gate.ps1`, moyennes des 6 scènes de référence, ms GPU)
+| Passe | Vanilla | `Profile_Perf` | `Profile_Ultra` |
+| :--- | ---: | ---: | ---: |
+| Ombres | 0,00 | 0,04 | 0,19 |
+| Scène 3D (eau incluse) | 1,28 | 3,00 | 5,79 |
+| GTAO | — | 1,22 | 2,56 |
+| Post (bloom, tonemap, CAS, resolve) | — | 0,95 | 1,98 |
+| HUD | 0,10 | 0,15 | 0,24 |
+| **Frame moyenne** (pire scène) | 2,38 (3,15) | 5,49 (6,22) | 9,02 (9,98) |
+| **Frame p99** moyenne (pire scène) | 4,47 (11,09) | 7,86 (10,72) | 12,13 (15,20) |
+
+Budget 16,6 ms tenu partout ; l'auto-arbitrage (cap des point lights → GTAO off en Perf → MSAA 2x) n'a pas été déclenché. Le GTAO est activé en Perf car la frame reste < 14 ms. Couverture PBR : 2 393 entrées de manifest, 3 370 textures appariées, 3 360 albédos HD, 0 échec de chargement, 92,2 % des draws 3D.
+
+### 7.3 Test de fuite
+Le tas du processus (`HeapWalk`) est stable à ±0,01 Mo sur le cycle établi. Les variations résiduelles des private bytes (jusqu'à +25 Mo) venaient des pools internes du pilote D3D : chaque échantillon est donc pris après GPU idle + `ClearState` + `IDXGIDevice3::Trim` (`M4TrimDriverMemory`). Résultat : régime établi ≤ 1,9 Mo et total ≤ 3,8 Mo sur les 9 runs (seuils 4 / 24 Mo). Le harnais affiche la répartition tas / reste à chaque run.
+
+### 7.4 Gate
+`run_m4_gate.ps1` enchaîne m4 (Vanilla / Perf / Ultra), m1, m2 et m3 ; m3 tourne en un processus par fréquence (`--interp-fps=20/60/120/240`) pour respecter le timeout de 180 s par lancement (240 Hz ≈ 165 s).
+
+## 8. Notes de Build
 - **LTCG** : Shipwright active `/GL` + `/LTCG` sur `soh` en Release. `OOT_ENABLE_LTCG=OFF` par défaut pour l'itération; les binaires de benchmark comparés à la référence M1 sont construits avec `-DOOT_ENABLE_LTCG=ON`. Les éditions de liens sont sérialisées (pool Ninja `link_pool=1`) et `LINK=/CGTHREADS:1` limite la RAM du code-gen LTCG.
 - **Dépendances d'en-têtes Ninja** : Ninja reconnaît le préfixe `/showIncludes` de `cl.exe` octet par octet. Avec un MSVC localisé (français), CMake écrit ce préfixe dans la page de code de la console de configuration, `cl.exe` l'émet dans celle de la console de build : si elles diffèrent, plus aucune dépendance d'en-tête n'est suivie. `toolchain_env.ps1` fixe `VSLANG=1033` (effectif avec le pack de langue anglais); sinon, configurer et compiler depuis la même console.
 - **Isolation des réglages entre runs** : le moteur sauvegarde `runtime_assets/shipofharkinian.json` à la sortie. `bench_ab.ps1` et `m3_audit.ps1` le restaurent avant chaque run, pour que les réglages par défaut d'un binaire (M3 active le culling Hor+, la distance étendue et les modèles HD) ne fuient pas dans le run d'un autre; `bench_ab.ps1 -ConfigCVars 'gEnhancements.X=0,...'` force des réglages identiques pour tous les candidats.
