@@ -56,6 +56,8 @@ struct MaterialStats {
     uint32_t albedoReplaced = 0;   // HD albedo actually used
     uint32_t albedoRejected = 0;   // entry found but size / aspect mismatch with the decoded texture
     uint32_t loadFailures = 0;     // missing / unreadable DDS
+    uint32_t bgReplaced = 0;       // M4.4 HD pre-rendered backgrounds used
+    uint64_t bgDraws = 0;          // M4.4 draws sampled bicubic (BgJpeg / skybox)
     uint64_t pbrDraws = 0;         // draw calls with a PBR material bound (normal / ORM)
     uint64_t draws3d = 0;          // lit 3D draw calls (denominator)
     std::vector<std::string> samples;

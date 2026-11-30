@@ -1,4 +1,5 @@
 #include "gpu/M4PostFx.h"
+#include "gpu/GpuTimers.h"
 
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -25,10 +26,17 @@ cbuffer PostCB : register(b0) {
     float intensity;  // bloom strength
     float knee;       // tonemap: identity below, shoulder above (display value)
     float casSharp;   // 0..1
-    uint flags;       // 1 bloom, 2 tonemap, 4 cas, 8 backdrop, 16 filmic S-curve
+    uint flags;       // 1 bloom, 2 tonemap, 4 cas, 8 backdrop, 16 filmic S-curve, 32 ambient occlusion
     float pad0;
     float4 backdrop;
+    float4 proj;      // P00, P11, P22, P32 (view -> clip, row vectors)
+    float4 proj2;     // P23, P33, AO radius (world units), AO strength
+    float4 aoTexel;   // full-resolution scene: 1 / width, 1 / height, width, height
+    float4 aoInfo;    // AO target texel (x, y), reversed-Z (1) / forward depth (0), unused
 };
+Texture2D<float> gDepth : register(t2);
+Texture2DMS<float> gDepthMS : register(t3);
+Texture2D<float> gAo : register(t4);
 Texture2D gSrc : register(t0);
 Texture2D gBloom : register(t1);
 SamplerState gLinear : register(s0);
@@ -102,6 +110,15 @@ float4 PSComposite(VSOut i) : SV_Target {
     gSrc.GetDimensions(w, h);
     int2 size = int2(w, h);
     float3 c = Sanitize(LoadClamped(p, size));
+    if (flags & 32u) {
+        // 4x4 box from four bilinear taps: removes the per-pixel rotation noise of the AO pass.
+        float2 t = aoInfo.xy;
+        float ao = 0.25 * (gAo.SampleLevel(gLinear, i.uv + float2(-t.x, -t.y), 0) +
+                           gAo.SampleLevel(gLinear, i.uv + float2(t.x, -t.y), 0) +
+                           gAo.SampleLevel(gLinear, i.uv + float2(-t.x, t.y), 0) +
+                           gAo.SampleLevel(gLinear, i.uv + float2(t.x, t.y), 0));
+        c *= ao;
+    }
 
     if (flags & 4u) {
         // Contrast adaptive sharpening (cross), skipped on HDR values (amp -> 0 above 1.0).
@@ -144,6 +161,88 @@ float4 PSComposite(VSOut i) : SV_Target {
     return float4(saturate(c), 1.0);
 }
 
+// --- M4.4 ground-truth-style ambient occlusion (horizon based, cosine weighted). ---
+// Pass 1 (PSLinZ / PSLinZMS): half-resolution linear view distance (R32F, 0 = far plane) from the scene depth.
+// Pass 2 (PSAo): AO from that small texture only (cache friendly; MSAA depth reads are expensive).
+Texture2D<float> gLinZ : register(t5);
+
+float LinearFromDepth(float d) {
+    bool far = aoInfo.z > 0.5 ? d <= 1e-6 : d >= 1.0 - 1e-7;
+    if (far) {
+        return 0.0;
+    }
+    float t = aoInfo.z > 0.5 ? 1.0 - 2.0 * d : 2.0 * d - 1.0;
+    float vz = (proj.w - t * proj2.y) / (t * proj2.x - proj.z);
+    return max(vz * proj2.x + proj2.y, 1e-3); // w = distance along the view axis
+}
+
+float4 PSLinZ(VSOut i) : SV_Target {
+    int2 p = min(int2(i.uv * aoTexel.zw), int2(aoTexel.zw) - 1);
+    return LinearFromDepth(gDepth.Load(int3(p, 0))).xxxx;
+}
+
+float4 PSLinZMS(VSOut i) : SV_Target {
+    int2 p = min(int2(i.uv * aoTexel.zw), int2(aoTexel.zw) - 1);
+    return LinearFromDepth(gDepthMS.Load(p, 0)).xxxx;
+}
+
+float3 ViewPosLin(float2 uv, float w) {
+    float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    return float3(ndc.x * w / proj.x, ndc.y * w / proj.y, -w);
+}
+
+float LinAt(int2 q) {
+    q = clamp(q, int2(0, 0), int2(1.0 / aoInfo.xy) - 1);
+    return gLinZ.Load(int3(q, 0));
+}
+
+float4 PSAo(VSOut i) : SV_Target {
+    int2 p = int2(i.pos.xy);
+    float w0 = LinAt(p);
+    if (w0 <= 0.0) {
+        return 1.0.xxxx; // far plane: sky, pre-rendered backgrounds
+    }
+    float2 tx = aoInfo.xy;
+    float2 uv = (float2(p) + 0.5) * tx;
+    float3 P = ViewPosLin(uv, w0);
+    float3 px0 = ViewPosLin(uv - float2(tx.x, 0), LinAt(p - int2(1, 0)));
+    float3 px1 = ViewPosLin(uv + float2(tx.x, 0), LinAt(p + int2(1, 0)));
+    float3 py0 = ViewPosLin(uv - float2(0, tx.y), LinAt(p - int2(0, 1)));
+    float3 py1 = ViewPosLin(uv + float2(0, tx.y), LinAt(p + int2(0, 1)));
+    float3 dx = abs(px1.z - P.z) < abs(P.z - px0.z) ? px1 - P : P - px0;
+    float3 dy = abs(py1.z - P.z) < abs(P.z - py0.z) ? py1 - P : P - py0;
+    float3 N = normalize(cross(dy, dx));
+    if (dot(N, -P) < 0.0) {
+        N = -N;
+    }
+    float R = proj2.z;
+    // Radius in AO texels (the AO target is half the scene height).
+    float rPix = clamp(R * proj.y * 0.5 / (w0 * tx.y), 2.0, 48.0);
+    float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
+    float occ = 0.0;
+    float wsum = 0.0;
+    [unroll] for (int k = 0; k < 3; ++k) {
+        float a = (noise + k) * (3.14159265 / 3.0);
+        float2 dir = float2(cos(a), sin(a));
+        [unroll] for (int j = 1; j <= 3; ++j) {
+            float r = rPix * ((j - 0.5 + noise * 0.5) / 3.0);
+            [unroll] for (int sgn = -1; sgn <= 1; sgn += 2) {
+                int2 q = p + int2(round(dir * (r * sgn)));
+                float wq = LinAt(q);
+                float3 S = ViewPosLin((float2(q) + 0.5) * tx, wq);
+                float3 v = S - P;
+                float dist2 = dot(v, v);
+                float falloff = saturate(1.0 - dist2 / (R * R));
+                float h = saturate(dot(N, v) * rsqrt(max(dist2, 1e-4)) - 0.08);
+                occ += (wq <= 0.0 ? 0.0 : h * falloff);
+                wsum += 1.0;
+            }
+        }
+    }
+    float ao = 1.0 - saturate(2.0 * occ / wsum) * proj2.w;
+    return saturate(ao).xxxx;
+}
+
 // Exact copy (point sampling at texel centres) of a source rect: passthrough and CopyFramebuffer.
 float4 PSCopy(VSOut i) : SV_Target {
     float2 uv = srcRect.xy + i.uv * srcRect.zw;
@@ -161,6 +260,10 @@ struct PostCB {
     uint32_t flags;
     float pad0;
     float backdrop[4];
+    float proj[4];
+    float proj2[4];
+    float aoTexel[4];
+    float aoInfo[4];
 };
 static_assert(sizeof(PostCB) % 16 == 0, "cbuffer size must be a multiple of 16");
 
@@ -169,6 +272,7 @@ constexpr uint32_t kFlagTonemap = 2;
 constexpr uint32_t kFlagCas = 4;
 constexpr uint32_t kFlagBackdrop = 8;
 constexpr uint32_t kFlagFilmic = 16;
+constexpr uint32_t kFlagAo = 32;
 
 struct BloomLevel {
     ComPtr<ID3D11Texture2D> tex;
@@ -185,7 +289,59 @@ struct M4PostFx::Impl {
     pD3DCompile compile = nullptr;
 
     ComPtr<ID3D11VertexShader> vsFull;
-    ComPtr<ID3D11PixelShader> psPrefilter, psDown, psUp, psComposite, psCopy;
+    ComPtr<ID3D11PixelShader> psPrefilter, psDown, psUp, psComposite, psCopy, psAo, psLinZ, psLinZMS;
+    // M4.4 AO target (R8, scene size) and the projection of the frame
+    ComPtr<ID3D11Texture2D> aoTex;
+    ComPtr<ID3D11RenderTargetView> aoRtv;
+    ComPtr<ID3D11ShaderResourceView> aoSrv;
+    ComPtr<ID3D11Texture2D> linTex;
+    ComPtr<ID3D11RenderTargetView> linRtv;
+    ComPtr<ID3D11ShaderResourceView> linSrv;
+    uint32_t aoW = 0, aoH = 0;
+    float projection[6] = {};
+    bool hasProjection = false;
+    bool aoReady = false;
+
+    bool EnsureAo(uint32_t w, uint32_t h) {
+        if (aoTex && aoW == w && aoH == h) {
+            return true;
+        }
+        aoTex.Reset();
+        aoRtv.Reset();
+        aoSrv.Reset();
+        linTex.Reset();
+        linRtv.Reset();
+        linSrv.Reset();
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = w;
+        td.Height = h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(device->CreateTexture2D(&td, nullptr, aoTex.GetAddressOf())) ||
+            FAILED(device->CreateRenderTargetView(aoTex.Get(), nullptr, aoRtv.GetAddressOf())) ||
+            FAILED(device->CreateShaderResourceView(aoTex.Get(), nullptr, aoSrv.GetAddressOf()))) {
+            aoTex.Reset();
+            aoRtv.Reset();
+            aoSrv.Reset();
+            return false;
+        }
+        td.Format = DXGI_FORMAT_R32_FLOAT;
+        if (FAILED(device->CreateTexture2D(&td, nullptr, linTex.GetAddressOf())) ||
+            FAILED(device->CreateRenderTargetView(linTex.Get(), nullptr, linRtv.GetAddressOf())) ||
+            FAILED(device->CreateShaderResourceView(linTex.Get(), nullptr, linSrv.GetAddressOf()))) {
+            aoTex.Reset();
+            aoRtv.Reset();
+            aoSrv.Reset();
+            return false;
+        }
+        aoW = w;
+        aoH = h;
+        return true;
+    }
     ComPtr<ID3D11Buffer> cb;
     ComPtr<ID3D11SamplerState> linearClamp, pointClamp;
     ComPtr<ID3D11BlendState> blendOpaque, blendAdd;
@@ -253,9 +409,9 @@ struct M4PostFx::Impl {
                                                     out.GetAddressOf()));
     }
 
-    bool CompilePS(const char* entry, ComPtr<ID3D11PixelShader>& out) {
+    bool CompilePS(const char* entry, ComPtr<ID3D11PixelShader>& out, const char* target = "ps_4_0") {
         ComPtr<ID3DBlob> blob, err;
-        if (FAILED(compile(kPostHlsl, std::strlen(kPostHlsl), "M4PostFx", nullptr, nullptr, entry, "ps_4_0",
+        if (FAILED(compile(kPostHlsl, std::strlen(kPostHlsl), "M4PostFx", nullptr, nullptr, entry, target,
                            D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, blob.GetAddressOf(), err.GetAddressOf()))) {
             std::fprintf(stderr, "[M4PostFx] %s: %s\n", entry, err ? (const char*)err->GetBufferPointer() : "?");
             return false;
@@ -408,8 +564,8 @@ struct M4PostFx::Impl {
     }
 
     void UnbindInputs() {
-        ID3D11ShaderResourceView* none[2] = { nullptr, nullptr };
-        ctx->PSSetShaderResources(0, 2, none);
+        ID3D11ShaderResourceView* none[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };
+        ctx->PSSetShaderResources(0, 5, none);
     }
 };
 
@@ -432,6 +588,9 @@ bool M4PostFx::Init(ID3D11Device* device, ID3D11DeviceContext* context, void* d3
     bool ok = s.CompileVS("VSFull", s.vsFull) && s.CompilePS("PSPrefilter", s.psPrefilter) &&
               s.CompilePS("PSDown", s.psDown) && s.CompilePS("PSUp", s.psUp) &&
               s.CompilePS("PSComposite", s.psComposite) && s.CompilePS("PSCopy", s.psCopy);
+    // GTAO is optional: a failure only disables the AO pass (unsized MSAA depth needs ps_4_1).
+    s.aoReady = s.CompilePS("PSAo", s.psAo, "ps_4_1") && s.CompilePS("PSLinZ", s.psLinZ, "ps_4_1") &&
+                 s.CompilePS("PSLinZMS", s.psLinZMS, "ps_4_1");
 
     D3D11_BUFFER_DESC bd{};
     bd.ByteWidth = sizeof(PostCB);
@@ -496,6 +655,7 @@ void M4PostFx::BeginFrame(const M4RenderSettings& settings, uint32_t width, uint
     Impl& s = *mImpl;
     s.settings = settings;
     s.sceneActive = false;
+    s.hasProjection = false; // set again by the frame's first depth-writing 3D draws
     if (!settings.hdrScene || width == 0 || height == 0) {
         return;
     }
@@ -569,7 +729,6 @@ void M4PostFx::FinishScene(ID3D11RenderTargetView* dst, uint32_t dstW, uint32_t 
     }
 
     s.ctx->OMSetRenderTargets(0, nullptr, nullptr); // the scene target becomes a shader input
-    ID3D11ShaderResourceView* scene = s.SceneColorSrv();
     s.BindCommonState();
 
     PostCB cb{};
@@ -582,11 +741,48 @@ void M4PostFx::FinishScene(ID3D11RenderTargetView* dst, uint32_t dstW, uint32_t 
     cb.knee = std::clamp(s.settings.tonemapKnee, 0.05f, 0.99f);
     cb.casSharp = std::clamp(s.settings.casSharpness, 0.0f, 1.0f);
 
+    // M4.4 GTAO from the scene depth (the 3D world only: the HUD is drawn after this marker).
+    bool doAo = false;
+    if (preHud && s.aoReady && s.settings.gtao && s.hasProjection && s.depthSrv &&
+        s.EnsureAo(std::max(1u, s.width / 2), std::max(1u, s.height / 2))) {
+        GpuTimers::Instance().Mark(GpuMark::PostBegin);
+        for (int k = 0; k < 4; ++k) {
+            cb.proj[k] = s.projection[k];
+        }
+        cb.proj2[0] = s.projection[4];
+        cb.proj2[1] = s.projection[5];
+        cb.proj2[2] = s.settings.gtaoRadius;
+        cb.proj2[3] = std::clamp(s.settings.gtaoStrength, 0.0f, 1.0f);
+        cb.aoTexel[0] = 1.0f / (float)s.width;
+        cb.aoTexel[1] = 1.0f / (float)s.height;
+        cb.aoTexel[2] = (float)s.width;
+        cb.aoTexel[3] = (float)s.height;
+        cb.aoInfo[0] = 1.0f / (float)s.aoW;
+        cb.aoInfo[1] = 1.0f / (float)s.aoH;
+        cb.aoInfo[2] = s.settings.reversedZ ? 1.0f : 0.0f;
+        ID3D11ShaderResourceView* depthSlots[2] = { s.samples > 1 ? nullptr : s.depthSrv.Get(),
+                                                    s.samples > 1 ? s.depthSrv.Get() : nullptr };
+        s.ctx->PSSetShaderResources(2, 2, depthSlots);
+        s.SetPass(s.linRtv.Get(), s.aoW, s.aoH, s.samples > 1 ? s.psLinZMS.Get() : s.psLinZ.Get(),
+                  s.blendOpaque.Get(), nullptr, nullptr, cb);
+        ID3D11ShaderResourceView* noDepth[2] = { nullptr, nullptr };
+        s.ctx->PSSetShaderResources(2, 2, noDepth);
+        s.SetPass(s.aoRtv.Get(), s.aoW, s.aoH, s.psAo.Get(), s.blendOpaque.Get(), nullptr, nullptr, cb);
+        doAo = true;
+        ++s.stats.aoPasses;
+    }
+    if (preHud) {
+        GpuTimers::Instance().Mark(GpuMark::AoEnd);
+    }
+
+    ID3D11ShaderResourceView* scene = s.SceneColorSrv(); // MSAA resolve (timed in the post span)
+
     if (!preHud) {
         s.SetPass(dst, dstW, dstH, s.psCopy.Get(), s.blendOpaque.Get(), scene, nullptr, cb);
         s.UnbindInputs();
         return;
     }
+
 
     const bool doBloom = s.settings.bloom && !s.bloom.empty();
     if (doBloom) {
@@ -610,11 +806,15 @@ void M4PostFx::FinishScene(ID3D11RenderTargetView* dst, uint32_t dstW, uint32_t 
 
     cb.flags = (doBloom ? kFlagBloom : 0u) | (s.settings.tonemap ? kFlagTonemap : 0u) |
                (s.settings.cas ? kFlagCas : 0u) | (s.settings.testHudBackdrop ? kFlagBackdrop : 0u) |
-               (s.settings.tonemap && s.settings.filmicTonemap ? kFlagFilmic : 0u);
+               (s.settings.tonemap && s.settings.filmicTonemap ? kFlagFilmic : 0u) | (doAo ? kFlagAo : 0u);
     cb.backdrop[0] = 0.25f;
     cb.backdrop[1] = 0.5f;
     cb.backdrop[2] = 0.75f;
     cb.backdrop[3] = 1.0f;
+    if (doAo) {
+        ID3D11ShaderResourceView* aoSlot = s.aoSrv.Get();
+        s.ctx->PSSetShaderResources(4, 1, &aoSlot);
+    }
     s.SetPass(dst, dstW, dstH, s.psComposite.Get(), s.blendOpaque.Get(), scene,
               doBloom ? s.bloom[0].srv.Get() : nullptr, cb);
     s.UnbindInputs();
@@ -652,6 +852,14 @@ void M4PostFx::CopySceneRegion(ID3D11RenderTargetView* dst, uint32_t dstW, uint3
     s.ctx->PSSetShaderResources(0, 1, &scene);
     s.ctx->Draw(3, 0);
     s.UnbindInputs();
+}
+
+void M4PostFx::SetProjection(const float p[6]) noexcept {
+    if (mImpl == nullptr) {
+        return;
+    }
+    std::memcpy(mImpl->projection, p, sizeof(mImpl->projection));
+    mImpl->hasProjection = true;
 }
 
 M4PostStats M4PostFx::Stats() const noexcept {

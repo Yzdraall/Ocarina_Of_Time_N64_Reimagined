@@ -449,6 +449,7 @@ void WriteScenesJson(std::ofstream& out) {
         out << "      \"gpu_submit_ms\": " << r.avgGpuSubmitMs << ",\n";
         out << "      \"gpu_timeline\": { \"valid_frames\": " << r.gpuValidFrames << ", \"avg_ms\": " << r.avgGpuMs
             << ", \"p99_ms\": " << r.p99GpuMs << ", \"scene3d_ms\": " << r.avgGpuScene3dMs
+            << ", \"shadow_ms\": " << r.avgGpuShadowMs << ", \"ao_ms\": " << r.avgGpuAoMs
             << ", \"post_ms\": " << r.avgGpuPostMs << ", \"hud_ms\": " << r.avgGpuHudMs << " },\n";
         out << "      \"draw_calls\": " << r.avgDrawCalls << ",\n";
         out << "      \"rdp_state_changes\": " << r.avgRdpStateChanges << ",\n";
@@ -508,18 +509,18 @@ void WriteM1BaselineJson() {
 void PrintScenesTable() {
     std::printf("%-15s | %8s | %8s | %8s | %8s | %6s | %7s | %7s | %10s | %5s | %s | %s\n", "Scene", "avg_ms",
                 "p99_ms", "cpu_ms", "gpu_ms", "draws", "rdp_chg", "binds", "heap_delta", "frame", "PNG",
-                "gpu_timeline avg/p99 (scene3d+post+hud)");
+                "gpu_timeline avg/p99 (shadow+scene3d+ao+post+hud)");
     std::printf("---------------------------------------------------------------------------------------------------"
                 "-----------------------\n");
     for (size_t i = 0; i < g_harness.sceneResults.size(); ++i) {
         const auto& r = g_harness.sceneResults[i];
         const uint32_t captureFrame = i < g_harness.sceneCaptureFrames.size() ? g_harness.sceneCaptureFrames[i] : 0;
         std::printf("%-15s | %8.3f | %8.3f | %8.3f | %8.3f | %6.1f | %7.1f | %7.1f | %10lld | %5u | %s | "
-                    "%.3f/%.3f (%.3f+%.3f+%.3f) n=%u\n",
+                    "%.3f/%.3f (%.3f+%.3f+%.3f+%.3f+%.3f) n=%u\n",
                     r.slug.c_str(), r.avgFrameMs, r.p99FrameMs, r.avgCpuSimMs, r.avgGpuSubmitMs, r.avgDrawCalls,
                     r.avgRdpStateChanges, r.avgGpuStateBinds, static_cast<long long>(r.heapBytesDelta), captureFrame,
-                    r.captureValid ? "PASS" : "FAIL", r.avgGpuMs, r.p99GpuMs, r.avgGpuScene3dMs, r.avgGpuPostMs,
-                    r.avgGpuHudMs, r.gpuValidFrames);
+                    r.captureValid ? "PASS" : "FAIL", r.avgGpuMs, r.p99GpuMs, r.avgGpuShadowMs, r.avgGpuScene3dMs,
+                    r.avgGpuAoMs, r.avgGpuPostMs, r.avgGpuHudMs, r.gpuValidFrames);
     }
 }
 

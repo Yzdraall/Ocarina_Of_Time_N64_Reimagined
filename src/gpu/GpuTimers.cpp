@@ -99,8 +99,10 @@ void GpuTimers::CollectReady() noexcept {
             };
             s.latest.valid = true;
             s.latest.totalMs = span(GpuMark::FrameBegin, GpuMark::FrameEnd);
-            s.latest.scene3dMs = span(GpuMark::FrameBegin, GpuMark::PostBegin);
-            s.latest.postMs = span(GpuMark::PostBegin, GpuMark::HudBegin);
+            s.latest.shadowMs = span(GpuMark::FrameBegin, GpuMark::ShadowEnd);
+            s.latest.scene3dMs = span(GpuMark::ShadowEnd, GpuMark::PostBegin);
+            s.latest.aoMs = span(GpuMark::PostBegin, GpuMark::AoEnd);
+            s.latest.postMs = span(GpuMark::AoEnd, GpuMark::HudBegin);
             s.latest.hudMs = span(GpuMark::HudBegin, GpuMark::FrameEnd);
         }
         slot.inFlight = false;
@@ -131,10 +133,11 @@ void GpuTimers::Mark(GpuMark mark) noexcept {
         return;
     }
     Impl::Slot& slot = mImpl->slots[static_cast<size_t>(mImpl->current)];
-    const size_t i = static_cast<size_t>(mark);
-    if (!slot.issued[i]) {
-        mImpl->context->End(slot.stamps[i].Get());
-        slot.issued[i] = true;
+    for (size_t i = 1; i <= static_cast<size_t>(mark); ++i) {
+        if (!slot.issued[i]) {
+            mImpl->context->End(slot.stamps[i].Get());
+            slot.issued[i] = true;
+        }
     }
 }
 
@@ -144,8 +147,7 @@ void GpuTimers::EndFrame() noexcept {
     }
     Impl& s = *mImpl;
     Impl::Slot& slot = s.slots[static_cast<size_t>(s.current)];
-    for (GpuMark m : { GpuMark::PostBegin, GpuMark::HudBegin, GpuMark::FrameEnd }) {
-        const size_t i = static_cast<size_t>(m);
+    for (size_t i = 1; i < kMarks; ++i) {
         if (!slot.issued[i]) {
             s.context->End(slot.stamps[i].Get());
             slot.issued[i] = true;

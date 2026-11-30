@@ -41,6 +41,8 @@ void PerfMetricsCollector::EndFrame(double totalFrameMs, double cpuSimMs, double
     mLastFrame.gpuScene3dMs = gpu.scene3dMs;
     mLastFrame.gpuPostMs = gpu.postMs;
     mLastFrame.gpuHudMs = gpu.hudMs;
+    mLastFrame.gpuShadowMs = gpu.shadowMs;
+    mLastFrame.gpuAoMs = gpu.aoMs;
 }
 
 void PerfMetricsCollector::RecordDrawCall() noexcept {
@@ -93,7 +95,7 @@ SceneBenchResult PerfMetricsCollector::Summarize(const std::string& slug, int32_
     double sumDraws = 0.0;
     double sumRdp = 0.0;
     double sumBinds = 0.0;
-    double sumGpuMs = 0.0, sumGpuScene = 0.0, sumGpuPost = 0.0, sumGpuHud = 0.0;
+    double sumGpuMs = 0.0, sumGpuScene = 0.0, sumGpuPost = 0.0, sumGpuHud = 0.0, sumGpuShadow = 0.0, sumGpuAo = 0.0;
     std::vector<double> sortedGpuMs;
 
     for (const auto& s : samples) {
@@ -110,6 +112,8 @@ SceneBenchResult PerfMetricsCollector::Summarize(const std::string& slug, int32_
             sumGpuScene += s.gpuScene3dMs;
             sumGpuPost += s.gpuPostMs;
             sumGpuHud += s.gpuHudMs;
+            sumGpuShadow += s.gpuShadowMs;
+            sumGpuAo += s.gpuAoMs;
         }
     }
 
@@ -136,6 +140,8 @@ SceneBenchResult PerfMetricsCollector::Summarize(const std::string& slug, int32_
         res.avgGpuScene3dMs = sumGpuScene * invG;
         res.avgGpuPostMs = sumGpuPost * invG;
         res.avgGpuHudMs = sumGpuHud * invG;
+        res.avgGpuShadowMs = sumGpuShadow * invG;
+        res.avgGpuAoMs = sumGpuAo * invG;
     }
     return res;
 }

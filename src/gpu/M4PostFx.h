@@ -21,6 +21,7 @@ struct M4PostStats {
     uint64_t compositesEndFrame = 0; // frames without marker (title, file select): exact passthrough
     uint64_t sceneCopies = 0;        // CopyFramebuffer reads of the scene while it was still HDR
     uint64_t targetCreations = 0;    // scene target (re)allocations (size or sample count changes)
+    uint64_t aoPasses = 0;           // M4.4 GTAO passes run
 };
 
 // M4.1 scene pipeline (Direct3D 11). The game's 3D is drawn into an RGBA16F (+ D32 Reversed-Z) target owned here
@@ -62,6 +63,10 @@ class M4PostFx {
                          int srcY1, int dstX0, int dstY0, int dstX1, int dstY1) noexcept;
 
     [[nodiscard]] M4PostStats Stats() const noexcept;
+
+    // M4.4 GTAO: projection of the frame's 3D view (row-vector clip = view * P): P00 (aspect adjusted), P11,
+    // P22, P32, P23, P33. Without it (no depth-writing 3D this frame) the AO pass is skipped.
+    void SetProjection(const float p[6]) noexcept;
 
   private:
     M4PostFx() = default;

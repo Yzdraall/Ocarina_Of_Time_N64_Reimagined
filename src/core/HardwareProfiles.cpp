@@ -17,7 +17,8 @@ constexpr HardwareProfileConfig kPerfPreset{
     /*anisotropicMaxSamples=*/16,
     /*aaMode=*/AntiAliasingMode::MSAA4x,
     /*tonemap=*/TonemapOperator::AgX,
-    /*enableGtao=*/false,
+    // M4.4: half-resolution GTAO measured at 7.9-9.0 ms avg frame in Perf (< 14 ms budget) -> enabled.
+    /*enableGtao=*/true,
     /*enableAlphaToCoverage=*/true,
     /*enableShadowPcf=*/false,
     /*enableHdrSceneTarget=*/true,

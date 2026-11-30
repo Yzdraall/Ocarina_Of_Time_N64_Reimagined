@@ -48,6 +48,13 @@ struct M4RenderSettings {
     bool hdAlbedo = false;          // HD albedo replaces the decoded N64 texture when sizes are compatible
     float specularGain = 0.6f;      // GGX specular strength (display-referred)
 
+    // M4.4
+    bool water = false;             // remake water: ripples, Fresnel sky reflection, sun glints, caustics below
+    bool gtao = false;              // ground-truth-style ambient occlusion from the scene depth (pre-HUD)
+    float gtaoRadius = 40.0f;       // world units (Link is ~50 tall as a child)
+    float gtaoStrength = 0.8f;
+    bool bgBicubic = false;         // pre-rendered backgrounds (BgJpeg) and skyboxes sampled bicubic, HD overrides
+
     // Test hooks: never enabled by a profile.
     bool testHudBackdrop = false;   // at the pre-HUD marker the 3D image is replaced by a constant colour
 };

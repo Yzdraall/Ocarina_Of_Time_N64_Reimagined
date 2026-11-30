@@ -56,6 +56,7 @@ typedef struct OotM4FrameLighting {
     float focus[3];       // shadow map centre (player / camera focus)
     float dayFactor;      // 0 night .. 1 noon
     uint32_t numPointLights;
+    float time; // seconds of gameplay (gameplayFrames / 20, deterministic in the harness): water animation
     OotM4PointLight points[OOT_M4_MAX_POINT_LIGHTS];
 } OotM4FrameLighting;
 

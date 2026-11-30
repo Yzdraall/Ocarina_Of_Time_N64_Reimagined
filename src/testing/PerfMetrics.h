@@ -21,6 +21,8 @@ struct FramePerfSample {
     double gpuScene3dMs = 0.0;
     double gpuPostMs = 0.0;
     double gpuHudMs = 0.0;
+    double gpuShadowMs = 0.0;
+    double gpuAoMs = 0.0;
 };
 
 struct SceneBenchResult {
@@ -40,6 +42,8 @@ struct SceneBenchResult {
     double avgGpuScene3dMs = 0.0;
     double avgGpuPostMs = 0.0;
     double avgGpuHudMs = 0.0;
+    double avgGpuShadowMs = 0.0;
+    double avgGpuAoMs = 0.0;
     int64_t heapBytesDelta = 0;
     std::string capturePath;
     bool captureValid = false;

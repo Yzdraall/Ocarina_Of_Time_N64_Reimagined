@@ -204,6 +204,7 @@ extern "C" void OotM4_CollectFrameLights(PlayState* play) {
 
     std::sort(cands, cands + n, [](const Candidate& x, const Candidate& y) { return x.score < y.score; });
     f.numPointLights = std::min<uint32_t>(n, OOT_M4_MAX_POINT_LIGHTS);
+    f.time = (float)(play->gameplayFrames % 72000) / 20.0f;
     for (uint32_t i = 0; i < f.numPointLights; ++i) {
         f.points[i] = cands[i].light;
     }

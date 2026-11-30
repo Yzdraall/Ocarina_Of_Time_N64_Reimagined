@@ -42,13 +42,16 @@ M4RenderSettings DefaultM4SettingsForActiveProfile() noexcept {
     s.filmicTonemap = s.tonemap;
     s.pbrMaterials = s.perPixelLighting;
     s.hdAlbedo = s.pbrMaterials;
+    s.water = s.perPixelLighting;
+    s.gtao = s.hdrScene && s.reversedZ && toggles.gtao;
+    s.bgBicubic = s.hdrScene && toggles.bgJpegBicubic;
     return s;
 }
 
 // OOT_M4="key=value,..." adjusts the profile values (testing and A/B captures without a rebuild).
 // Keys: rz, hdr, msaa, a2c, aniso, mips, bloom, tonemap, cas, knee, threshold, intensity, emissive, backdrop,
 // light, hemi, dyn, points, pointgain, shadows, shadowres, poisson, shadowk, shadowdbg, fog, fogk, filmic,
-// pbr, hdalbedo, spec.
+// pbr, hdalbedo, spec, water, gtao, gtaor, gtaok, bicubic.
 void ApplyM4EnvOverrides(M4RenderSettings& s) noexcept {
     static const std::string env = [] {
         const char* v = std::getenv("OOT_M4");
@@ -99,6 +102,11 @@ void ApplyM4EnvOverrides(M4RenderSettings& s) noexcept {
         else if (k == "pbr") s.pbrMaterials = b;
         else if (k == "hdalbedo") s.hdAlbedo = b;
         else if (k == "spec") s.specularGain = static_cast<float>(v);
+        else if (k == "water") s.water = b;
+        else if (k == "gtao") s.gtao = b;
+        else if (k == "gtaor") s.gtaoRadius = static_cast<float>(v);
+        else if (k == "gtaok") s.gtaoStrength = static_cast<float>(v);
+        else if (k == "bicubic") s.bgBicubic = b;
     }
 }
 
