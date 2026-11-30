@@ -73,7 +73,8 @@ bool LooksLikeLava(const uint8_t* rgba, uint32_t w, uint32_t h) {
 }
 
 void Record(EmissiveClass cls, const std::string& path) {
-    if (cls == EmissiveClass::None || path.empty() || !g_seen.insert(path).second) {
+    if (cls == EmissiveClass::None || cls == EmissiveClass::BlobShadow || path.empty() ||
+        !g_seen.insert(path).second) {
         return;
     }
     if (cls == EmissiveClass::Effect) {
@@ -116,6 +117,13 @@ EmissiveClass ClassifyEmissiveUpload(const uint8_t* rgba, uint32_t width, uint32
     if (g_context.empty()) {
         return EmissiveClass::None;
     }
+    {
+        const std::string p = Lower(g_context);
+        if (p.find("circleshadowtex") != std::string::npos || p.find("footshadowtex") != std::string::npos ||
+            p.find("horseshadowtex") != std::string::npos) {
+            return EmissiveClass::BlobShadow;
+        }
+    }
     EmissiveClass cls = ClassifyEmissivePath(g_context);
     if (cls == EmissiveClass::None) {
         const std::string p = Lower(g_context);
@@ -135,6 +143,8 @@ float EmissiveGainFor(EmissiveClass cls, float effectGain) noexcept {
         case EmissiveClass::Lava:
             // Large surfaces: half the boost, so the bloom stays a glow instead of washing the room.
             return std::max(1.0f, 1.0f + 0.5f * (effectGain - 1.0f));
+        case EmissiveClass::BlobShadow:
+            return -1.0f;
         default:
             return 1.0f;
     }

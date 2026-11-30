@@ -542,6 +542,19 @@ void PrintM4PostStats() {
                                 static_cast<ull>(depthStats.sync), static_cast<ull>(depthStats.exact),
                                 static_cast<ull>(depthStats.nearest), static_cast<ull>(depthStats.farFallback),
                                 static_cast<ull>(depthStats.blocked));
+                    const Fast::GfxRenderingAPIDX11::M4LightStats& ls = rapi->mM4LightStats;
+                    const double lf = ls.frames ? (double)ls.frames : 1.0;
+                    const double sf = ls.shadowFrames ? (double)ls.shadowFrames : 1.0;
+                    std::printf("M4 Lighting: frames=%llu light_sets=%llu (%.1f/frame) points avg=%.2f max=%u "
+                                "shadow_frames=%llu casters avg=%.0f max=%u tris\n",
+                                static_cast<ull>(ls.frames), static_cast<ull>(ls.lightSets),
+                                (double)ls.lightSets / lf, (double)ls.pointLightsSum / lf, ls.maxPointLights,
+                                static_cast<ull>(ls.shadowFrames), (double)ls.casterTriangles / sf,
+                                ls.maxCasterTriangles);
+                    std::printf("M4 Shadow casters rejected (tris): alpha=%llu no_ztest=%llu no_zwrite=%llu decal=%llu no_light_layout=%llu\n",
+                                static_cast<ull>(ls.rejTris[0]), static_cast<ull>(ls.rejTris[1]),
+                                static_cast<ull>(ls.rejTris[2]), static_cast<ull>(ls.rejTris[3]),
+                                static_cast<ull>(ls.rejTris[4]));
                 }
             }
         }

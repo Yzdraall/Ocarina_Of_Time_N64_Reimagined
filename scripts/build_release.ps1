@@ -33,5 +33,15 @@ foreach ($src in $sohSources) {
 $code = $LASTEXITCODE
 Get-Content $log | Where-Object { $_ -match 'error|FAILED|Linking|warning C4(700|701|703)' } | Select-Object -Last 40 |
     ForEach-Object { Write-Host $_ }
+if ($code -eq 0) {
+    # soh.exe reads the Fast3D shader templates from runtime_assets/soh.o2r: keep it in sync with the build.
+    $built = Join-Path $repo 'build\release\soh\soh.o2r'
+    $runtime = Join-Path $repo 'runtime_assets\soh.o2r'
+    if ((Test-Path $built) -and (-not (Test-Path $runtime) -or
+            (Get-Item $built).LastWriteTime -gt (Get-Item $runtime).LastWriteTime)) {
+        Copy-Item -LiteralPath $built -Destination $runtime -Force
+        Write-Host "[build_release] soh.o2r -> runtime_assets"
+    }
+}
 Write-Host "[build_release] exit=$code"
 exit $code

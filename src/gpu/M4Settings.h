@@ -33,11 +33,12 @@ struct M4RenderSettings {
     bool hemiLight = false;         // sky/ground hemisphere + sun term on scenery (outdoors), from EnvLightSettings
     bool dynamicLights = false;     // per-pixel point lights (lightCtx + dedicated sources) on scenery and actors
     uint32_t maxPointLights = 8;    // 8 (Perf) / 32 (Ultra)
-    float pointLightGain = 1.6f;    // HDR strength of point lights (> 1 feeds the bloom on bright surfaces)
+    float pointLightGain = 1.25f;    // HDR strength of point lights (> 1 feeds the bloom on bright surfaces)
     bool shadows = false;           // real-time sun / key-light shadow map
     uint32_t shadowResolution = 1024;
     bool shadowPoisson = false;     // false: PCF 3x3 (9 taps), true: Poisson disc 16 taps
     float shadowStrength = 0.55f;   // fraction of the key light removed in full shadow
+    bool shadowDebug = false;       // dev view: lit 3D pixels show the shadow factor (white lit, black shadowed)
     bool exponentialFog = false;    // per-pixel exponential fog replacing the per-vertex linear N64 fog
     float fogDensity = 1.6f;        // exponential shaping of the N64 fog range
     bool filmicTonemap = false;     // mild S-curve + AgX shoulder instead of identity-below-knee

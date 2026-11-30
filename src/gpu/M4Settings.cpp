@@ -45,7 +45,7 @@ M4RenderSettings DefaultM4SettingsForActiveProfile() noexcept {
 
 // OOT_M4="key=value,..." adjusts the profile values (testing and A/B captures without a rebuild).
 // Keys: rz, hdr, msaa, a2c, aniso, mips, bloom, tonemap, cas, knee, threshold, intensity, emissive, backdrop,
-// light, hemi, dyn, points, pointgain, shadows, shadowres, poisson, shadowk, fog, fogk, filmic.
+// light, hemi, dyn, points, pointgain, shadows, shadowres, poisson, shadowk, shadowdbg, fog, fogk, filmic.
 void ApplyM4EnvOverrides(M4RenderSettings& s) noexcept {
     static const std::string env = [] {
         const char* v = std::getenv("OOT_M4");
@@ -89,6 +89,7 @@ void ApplyM4EnvOverrides(M4RenderSettings& s) noexcept {
         else if (k == "shadowres") s.shadowResolution = static_cast<uint32_t>(v < 256.0 ? 256.0 : v);
         else if (k == "poisson") s.shadowPoisson = b;
         else if (k == "shadowk") s.shadowStrength = static_cast<float>(v);
+        else if (k == "shadowdbg") s.shadowDebug = v != 0.0;
         else if (k == "fog") s.exponentialFog = b;
         else if (k == "fogk") s.fogDensity = static_cast<float>(v);
         else if (k == "filmic") s.filmicTonemap = b;

@@ -25,7 +25,7 @@ cbuffer PostCB : register(b0) {
     float intensity;  // bloom strength
     float knee;       // tonemap: identity below, shoulder above (display value)
     float casSharp;   // 0..1
-    uint flags;       // 1 bloom, 2 tonemap, 4 cas, 8 backdrop
+    uint flags;       // 1 bloom, 2 tonemap, 4 cas, 8 backdrop, 16 filmic S-curve
     float pad0;
     float4 backdrop;
 };
@@ -44,7 +44,10 @@ VSOut VSFull(uint id : SV_VertexID) {
     return o;
 }
 
-float3 ToLin(float3 c) { return pow(max(c, 0.0), 2.2); }
+// Scene values are clamped (NaN -> 0 through max, overflow to 32) before linearisation: one Inf texel in the
+// 16-bit float scene would otherwise spread over the whole bloom chain and turn the frame black.
+float3 Sanitize(float3 c) { return min(max(c, 0.0), 32.0); }
+float3 ToLin(float3 c) { return pow(Sanitize(c), 2.2); }
 float3 ToDisp(float3 c) { return pow(max(c, 0.0), 1.0 / 2.2); }
 float Max3(float3 c) { return max(c.r, max(c.g, c.b)); }
 
@@ -98,7 +101,7 @@ float4 PSComposite(VSOut i) : SV_Target {
     uint w, h;
     gSrc.GetDimensions(w, h);
     int2 size = int2(w, h);
-    float3 c = LoadClamped(p, size);
+    float3 c = Sanitize(LoadClamped(p, size));
 
     if (flags & 4u) {
         // Contrast adaptive sharpening (cross), skipped on HDR values (amp -> 0 above 1.0).
@@ -116,6 +119,14 @@ float4 PSComposite(VSOut i) : SV_Target {
     if (flags & 1u) {
         float3 lin = ToLin(c) + gBloom.SampleLevel(gLinear, i.uv, 0).rgb * intensity;
         c = ToDisp(lin);
+    }
+
+    if (flags & 16u) {
+        // M4.2 filmic "remake" curve: gentle S-curve on the display value, pinned at 0, 0.5 and 1 (slightly deeper
+        // shadows, slightly brighter upper mids, same white point); values above 1 go to the AgX shoulder below.
+        float3 x = saturate(c);
+        float3 sc = x + 0.22 * (x - 0.5) * x * (1.0 - x) * 2.0;
+        c = c + (sc - x);
     }
 
     if (flags & 2u) {
@@ -157,6 +168,7 @@ constexpr uint32_t kFlagBloom = 1;
 constexpr uint32_t kFlagTonemap = 2;
 constexpr uint32_t kFlagCas = 4;
 constexpr uint32_t kFlagBackdrop = 8;
+constexpr uint32_t kFlagFilmic = 16;
 
 struct BloomLevel {
     ComPtr<ID3D11Texture2D> tex;
@@ -597,7 +609,8 @@ void M4PostFx::FinishScene(ID3D11RenderTargetView* dst, uint32_t dstW, uint32_t 
     }
 
     cb.flags = (doBloom ? kFlagBloom : 0u) | (s.settings.tonemap ? kFlagTonemap : 0u) |
-               (s.settings.cas ? kFlagCas : 0u) | (s.settings.testHudBackdrop ? kFlagBackdrop : 0u);
+               (s.settings.cas ? kFlagCas : 0u) | (s.settings.testHudBackdrop ? kFlagBackdrop : 0u) |
+               (s.settings.tonemap && s.settings.filmicTonemap ? kFlagFilmic : 0u);
     cb.backdrop[0] = 0.25f;
     cb.backdrop[1] = 0.5f;
     cb.backdrop[2] = 0.75f;

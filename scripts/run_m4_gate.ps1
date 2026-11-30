@@ -15,7 +15,9 @@ param(
     # Short dev loop: only these runs (e.g. -Only perf or -Only vanilla,perf). Default: all.
     [string[]]$Only = @(),
     [string]$Exe = 'x64\Release\soh.exe',
-    [int]$TimeoutSec = 180
+    [int]$TimeoutSec = 180,
+    # Dev only: extra OOT_M4 overrides appended to every selected run (e.g. -M4Extra 'points=8').
+    [string]$M4Extra = ''
 )
 
 $ErrorActionPreference = 'Continue'
@@ -49,7 +51,8 @@ if (Test-Path $config) { Copy-Item -LiteralPath $config -Destination $configBack
 
 $results = @()
 foreach ($r in $runs) {
-    if ($r.M4) { $env:OOT_M4 = $r.M4 } else { Remove-Item Env:OOT_M4 -ErrorAction SilentlyContinue }
+    $m4 = (@($r.M4, $M4Extra) | Where-Object { $_ }) -join ','
+    if ($m4) { $env:OOT_M4 = $m4 } else { Remove-Item Env:OOT_M4 -ErrorAction SilentlyContinue }
     if ($r.Tag) { $env:OOT_M4_TAG = $r.Tag } else { Remove-Item Env:OOT_M4_TAG -ErrorAction SilentlyContinue }
     $capDir = if ($r.Suite -eq 'm4') { "captures/m4/$($r.Name)" } else { "captures/$($r.Suite)" }
     $log = Join-Path $logDir "$($r.Name).log"
